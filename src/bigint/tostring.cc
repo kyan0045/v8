@@ -163,7 +163,7 @@ class ToStringFormatter {
         // multiplication.
         MAYBE_INTERRUPT(processor_->AddWorkEstimate(rest.len() * 10));
       }
-      MAYBE_INTERRUPT(if (processor_->should_terminate()) return );
+      MAYBE_INTERRUPT(if (processor_->should_terminate()) return);
       rest.Normalize();
       dividend = rest;
     } while (rest.len() > 1);
@@ -333,13 +333,16 @@ class RecursionLevel {
   friend class ToStringFormatter;
   RecursionLevel(digit_t base_divisor, uint32_t base_char_count,
                  Platform* platform)
-      : char_count_(base_char_count), divisor_(1, platform) {
+      : char_count_(base_char_count),
+        divisor_(1, platform),
+        buffer_(nullptr, Platform::Deleter(platform)) {
     divisor_[0] = base_divisor;
   }
   RecursionLevel(RecursionLevel* next, Platform* platform)
       : char_count_(next->char_count_ * 2),
         next_(next),
-        divisor_(next->divisor_.len() * 2, platform) {
+        divisor_(next->divisor_.len() * 2, platform),
+        buffer_(nullptr, Platform::Deleter(platform)) {
     next->is_toplevel_ = false;
     CHECK(char_count_ < std::numeric_limits<uint32_t>::max() / 2);
   }
@@ -347,6 +350,21 @@ class RecursionLevel {
   void LeftShiftDivisor() {
     leading_zero_shift_ = CountLeadingZeros(divisor_.msd());
     LeftShift(divisor_, divisor_, leading_zero_shift_);
+  }
+
+  // Returns a lazily allocated buffer for {right}, {left}, and (when
+  // {divisor_.len() > 1}) {DivideBarrett} scratch space on non-toplevel levels.
+  digit_t* GetBuffer(Platform* platform) {
+    DCHECK(!is_toplevel_);
+    if (!buffer_) {
+      uint32_t half = divisor_.len() + 1;
+      uint32_t total =
+          divisor_.len() == 1
+              ? 2 * half
+              : 2 * half + DivideBarrettScratchSpace(2 * divisor_.len());
+      buffer_.reset(platform->Allocate(total));
+    }
+    return buffer_.get();
   }
 
   int leading_zero_shift_{0};
@@ -357,6 +375,7 @@ class RecursionLevel {
   ScratchDigits divisor_;
   std::unique_ptr<Storage> inverse_storage_;
   Digits inverse_;
+  std::unique_ptr<digit_t[], Platform::Deleter> buffer_;
 };
 
 // static
@@ -505,11 +524,26 @@ char* ToStringFormatter::ProcessLevel(RecursionLevel* level, Digits chunk,
     return FillWithZeros(level, right_boundary, out, is_last_on_level);
   }
   // Step 3: Allocate space for the results.
-  // Allocate one extra digit so the next level can left-shift in-place.
-  // TODO(jkummerow): Consider caching the allocation on {level}.
-  ScratchDigits right(level->divisor_.len() + 1, platform_);
-  // Allocate one extra digit because DivideBarrett requires it.
-  ScratchDigits left(chunk.len() - level->divisor_.len() + 1, platform_);
+  // Recursion only ever descends to {level->next_}, so non-toplevel buffers
+  // are reused only after the invocation that filled them has returned.
+  // They are not zeroed; the division routines below write all digits of
+  // {left} and {right}.
+  // Allocate one extra digit in {right} so the next level can left-shift
+  // in-place, and one extra digit in {left} because DivideBarrett requires it.
+  uint32_t right_len = level->divisor_.len() + 1;
+  uint32_t left_len = chunk.len() - level->divisor_.len() + 1;
+  std::unique_ptr<digit_t[], Platform::Deleter> toplevel_buf(
+      nullptr, Platform::Deleter(platform_));
+  digit_t* buf;
+  if (level->is_toplevel_) {
+    toplevel_buf.reset(platform_->Allocate(right_len + left_len));
+    buf = toplevel_buf.get();
+  } else {
+    DCHECK(left_len <= right_len);
+    buf = level->GetBuffer(platform_);
+  }
+  RWDigits right(buf, right_len);
+  RWDigits left(buf + right_len, left_len);
 
   // Step 4: Divide to split {chunk} into {left} and {right}.
   uint32_t inverse_len = chunk.len() - level->divisor_.len();
@@ -519,13 +553,26 @@ char* ToStringFormatter::ProcessLevel(RecursionLevel* level, Digits chunk,
     DivideSingle(left, right.digits(), chunk, level->divisor_[0]);
     for (uint32_t i = 1; i < right.len(); i++) right[i] = 0;
   } else {
-    ScratchDigits scratch(DivideBarrettScratchSpace(chunk.len()), platform_);
     // The top level only computes its inverse when {chunk.len()} is
-    // available. Other levels have precomputed theirs.
+    // available. Other levels have precomputed theirs. Compute the inverse
+    // before allocating Barrett scratch so their scratch spaces don't overlap.
     if (level->is_toplevel_) {
       level->ComputeInverse(processor_, chunk.len());
       if (processor_->should_terminate()) return out;
     }
+    uint32_t scratch_len = DivideBarrettScratchSpace(chunk.len());
+    std::unique_ptr<digit_t[], Platform::Deleter> toplevel_scratch(
+        nullptr, Platform::Deleter(platform_));
+    digit_t* scratch_ptr;
+    if (level->is_toplevel_) {
+      toplevel_scratch.reset(platform_->Allocate(scratch_len));
+      scratch_ptr = toplevel_scratch.get();
+    } else {
+      DCHECK(scratch_len <=
+             DivideBarrettScratchSpace(2 * level->divisor_.len()));
+      scratch_ptr = buf + 2 * right_len;
+    }
+    RWDigits scratch(scratch_ptr, scratch_len);
     Digits inverse = level->GetInverse(chunk.len());
     processor_->DivideBarrett(left, right, chunk, level->divisor_, inverse,
                               scratch);
@@ -545,8 +592,8 @@ char* ToStringFormatter::ProcessLevel(RecursionLevel* level, Digits chunk,
   // many characters as their level is responsible for.
   DCHECK(end_of_right_part == out - level->char_count_);
   USE(end_of_right_part);
-  // We intentionally don't use {end_of_right_part} here to be prepared for
-  // potential future multi-threaded execution.
+  // Caching buffers on {level} assumes single-threaded depth-first execution;
+  // parallel execution would require per-task buffers.
   return ProcessLevel(level->next_, left, out - level->char_count_,
                       is_last_on_level);
 }

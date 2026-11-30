@@ -278,6 +278,57 @@ void ProcessorImpl::DivideBarrett(RWDigits Q, RWDigits R, Digits A, Digits B,
   for (uint32_t i = final_q_len; i < orig_q_len; i++) Q[i] = 0;
 }
 
+void ProcessorImpl::DivideBarrettChunked(RWDigits Q, RWDigits R, Digits A,
+                                         Digits B, Digits I, RWDigits scratch) {
+  // This follows the variable names and algorithmic steps of
+  // DivideBurnikelZiegler().
+  uint32_t n = B.len();  // Chunk length.
+  // (5): {t} is the number of B-sized chunks of A.
+  uint32_t t = DIV_CEIL(A.len(), n);
+  DCHECK(t >= 3);
+  // (6)/(7): Z is used for the current 2-chunk block to be divided by B,
+  // initialized to the two topmost chunks of A.
+  uint32_t z_len = n * 2;
+  ScratchDigits Z(z_len, platform());
+  PutAt(Z, A + n * (t - 2), z_len);
+  // (8): For i from t-2 downto 0 do
+  uint32_t qi_len = n + 1;
+  ScratchDigits Qi(qi_len, platform());
+  ScratchDigits Ri(n, platform());
+  // First iteration unrolled and specialized.
+  {
+    uint32_t i = t - 2;
+    DivideBarrett(Qi, Ri, Z, B, I, scratch);
+    if (should_terminate()) return;
+    RWDigits target = Q + n * i;
+    // In the first iteration, all qi_len = n + 1 digits may be used.
+    uint32_t to_copy = std::min(qi_len, target.len());
+    for (uint32_t j = 0; j < to_copy; j++) target[j] = Qi[j];
+    for (uint32_t j = to_copy; j < target.len(); j++) target[j] = 0;
+#if DEBUG
+    for (uint32_t j = to_copy; j < Qi.len(); j++) {
+      DCHECK(Qi[j] == 0);
+    }
+#endif
+  }
+  // Now loop over any remaining iterations.
+  for (int i = t - 3; i >= 0; i--) {
+    // (8b): If i > 0, set Z_(i-1) = [Ri, A_(i-1)].
+    // (De-duped with unrolled first iteration, hence reading A_(i).)
+    PutAt(Z + n, Ri, n);
+    PutAt(Z, A + n * i, n);
+    // (8a): Compute Qi, Ri such that Zi = B*Qi + Ri.
+    DivideBarrett(Qi, Ri, Z, B, I, scratch);
+    if (should_terminate()) return;
+    DCHECK(Qi[qi_len - 1] == 0);
+    // (9): Return Q = [Q_(t-2), ..., Q_0]...
+    PutAt(Q + n * i, Qi, n);
+  }
+  Ri.Normalize();
+  DCHECK(Ri.len() <= R.len());
+  PutAt(R, Ri, R.len());
+}
+
 // Computes Q(uotient) and R(emainder) for A/B, using Barrett division.
 void ProcessorImpl::DivideBarrett(RWDigits Q, RWDigits R, Digits A, Digits B) {
   DCHECK(Q.len() > A.len() - B.len());
@@ -311,59 +362,13 @@ void ProcessorImpl::DivideBarrett(RWDigits Q, RWDigits R, Digits A, Digits B) {
   I.TrimOne();
   DCHECK(I.len() == i_len);
   if (A.len() > 2 * B.len()) {
-    // This follows the variable names and and algorithmic steps of
-    // DivideBurnikelZiegler().
-    uint32_t n = B.len();  // Chunk length.
-    // (5): {t} is the number of B-sized chunks of A.
-    uint32_t t = DIV_CEIL(A.len(), n);
-    DCHECK(t >= 3);
-    // (6)/(7): Z is used for the current 2-chunk block to be divided by B,
-    // initialized to the two topmost chunks of A.
-    uint32_t z_len = n * 2;
-    ScratchDigits Z(z_len, platform());
-    PutAt(Z, A + n * (t - 2), z_len);
-    // (8): For i from t-2 downto 0 do
-    uint32_t qi_len = n + 1;
-    ScratchDigits Qi(qi_len, platform());
-    ScratchDigits Ri(n, platform());
-    // First iteration unrolled and specialized.
-    {
-      uint32_t i = t - 2;
-      DivideBarrett(Qi, Ri, Z, B, I, scratch);
-      if (should_terminate()) return;
-      RWDigits target = Q + n * i;
-      // In the first iteration, all qi_len = n + 1 digits may be used.
-      uint32_t to_copy = std::min(qi_len, target.len());
-      for (uint32_t j = 0; j < to_copy; j++) target[j] = Qi[j];
-      for (uint32_t j = to_copy; j < target.len(); j++) target[j] = 0;
-#if DEBUG
-      for (uint32_t j = to_copy; j < Qi.len(); j++) {
-        DCHECK(Qi[j] == 0);
-      }
-#endif
-    }
-    // Now loop over any remaining iterations.
-    for (int i = t - 3; i >= 0; i--) {
-      // (8b): If i > 0, set Z_(i-1) = [Ri, A_(i-1)].
-      // (De-duped with unrolled first iteration, hence reading A_(i).)
-      PutAt(Z + n, Ri, n);
-      PutAt(Z, A + n * i, n);
-      // (8a): Compute Qi, Ri such that Zi = B*Qi + Ri.
-      DivideBarrett(Qi, Ri, Z, B, I, scratch);
-      DCHECK(Qi[qi_len - 1] == 0);
-      if (should_terminate()) return;
-      // (9): Return Q = [Q_(t-2), ..., Q_0]...
-      PutAt(Q + n * i, Qi, n);
-    }
-    Ri.Normalize();
-    DCHECK(Ri.len() <= R.len());
-    // (9): ...and R = R_0 * 2^(-leading_zeros).
-    RightShift(R, Ri, b_normalized.shift());
+    DivideBarrettChunked(Q, R, A, B, I, scratch);
   } else {
     DivideBarrett(Q, R, A, B, I, scratch);
-    if (should_terminate()) return;
-    RightShift(R, R, b_normalized.shift());
   }
+  if (should_terminate()) return;
+  // (9): ...and R = R_0 * 2^(-leading_zeros).
+  RightShift(R, R, b_normalized.shift());
 }
 
 }  // namespace bigint

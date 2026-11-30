@@ -40,6 +40,8 @@ class ProcessorImpl : public Processor {
   void DivideBarrett(RWDigits Q, RWDigits R, Digits A, Digits B);
   void DivideBarrett(RWDigits Q, RWDigits R, Digits A, Digits B, Digits I,
                      RWDigits scratch);
+  void DivideBarrettChunked(RWDigits Q, RWDigits R, Digits A, Digits B,
+                            Digits I, RWDigits scratch);
 
   void Invert(RWDigits Z, Digits V, RWDigits scratch);
   void InvertBasecase(RWDigits Z, Digits V, RWDigits scratch);

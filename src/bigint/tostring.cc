@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 
@@ -163,7 +164,7 @@ class ToStringFormatter {
         // multiplication.
         MAYBE_INTERRUPT(processor_->AddWorkEstimate(rest.len() * 10));
       }
-      MAYBE_INTERRUPT(if (processor_->should_terminate()) return );
+      MAYBE_INTERRUPT(if (processor_->should_terminate()) return);
       rest.Normalize();
       dividend = rest;
     } while (rest.len() > 1);
@@ -282,7 +283,8 @@ void ToStringFormatter::BasePowerOfTwo() {
 // two halves that are register-sized and bail out to the base case.
 // Each higher level (executed earlier, prepared later) uses a divisor that is
 // the square of the previously-created "next" level's divisor. Preparation
-// terminates when the current divisor is at least half as large as the bigint.
+// terminates when the current divisor is at least roughly a quarter as large
+// as the bigint; the top level then performs up to three divisions.
 // We also precompute each level's divisor's inverse, so we can use
 // Barrett division later.
 //
@@ -291,32 +293,33 @@ void ToStringFormatter::BasePowerOfTwo() {
 //
 //              1234567890123
 //                    ↓
-//               %100000000 (a)              // RecursionLevel 2,
-//             /            \                // is_toplevel_ == true.
-//         12345            67890123
-//           ↓                  ↓
-//    (e) %10000             %10000 (b)      // RecursionLevel 1
-//        /    \            /      \
-//       1     2345      6789      0123
-//       ↓   (f) ↓         ↓ (d)     ↓
-// (g) %100    %100      %100      %100 (c)  // RecursionLevel 0
-//     / \     /   \     /   \     /   \
-//    00 01   23   45   67   89   01   23
-//        ↓    ↓    ↓    ↓    ↓    ↓    ↓    // Base case.
-//       "1" "23" "45" "67" "89" "01" "23"
+//               %10000 (a)                   // RecursionLevel 1,
+//             /            \                 // is_toplevel_ == true.
+//         123456789        0123
+//            ↓               ↓
+//       %10000 (c)         %100 (b)
+//       /        \         /  \
+//     12345     6789      01  23
+//       ↓         ↓
+//     %10000 (e) %100 (d)
+//     /   \      /  \
+//    1    2345  67  89
+//    ↓     ↓
+//  (fall  %100 (f)
+//  thru)  /  \
+//        23  45
+//   "1"  "23""45" "67""89" "01""23"
 //
-// We start building RecursionLevels in order 0 -> 1 -> 2, performing the
-// squarings 100² = 10000 and 10000² = 100000000 each only once. Execution
-// then happens in order (a) through (g); lower-level divisors are used
-// repeatedly. We build the string from right to left.
-// Note that we can skip the division at (g) and fall through directly.
-// Also, note that there are two chunks with value 1: one of them must produce
-// a leading "0" in its string representation, the other must not.
+// We start building RecursionLevels in order 0 -> 1, performing the squaring
+// 100² = 10000 only once. Execution then happens in order (a) through (f);
+// lower-level divisors are used repeatedly, and the top level repeats on its
+// quotient until it fits in the next level. We build the string from right to
+// left. Note that we can skip the division at the leftmost "1" and fall
+// through directly. Also, note that there are two chunks with value 1: one of
+// them must produce a leading "0" in its string representation, the other must
+// not.
 //
 // In this example, {base_divisor} is 100 and {base_char_count} is 2.
-
-// TODO(jkummerow): Investigate whether it is beneficial to build one or two
-// fewer RecursionLevels, and use the topmost level for more than one division.
 
 class RecursionLevel {
  public:
@@ -359,6 +362,14 @@ class RecursionLevel {
   Digits inverse_;
 };
 
+// Stop creating levels once {divisor^kTopLevelMultiplier > X}; the top level
+// then performs up to {kTopLevelMultiplier - 1} divisions. k = 2 is the
+// single-division baseline; k = 4 skips the most expensive top-level squaring
+// and inverse while keeping repeated-division work small (at most 3 + 2 + 1
+// Barrett steps, whereas larger k grows quadratically).
+constexpr uint32_t kTopLevelMultiplier = 4;
+static_assert(kTopLevelMultiplier >= 2);
+
 // static
 RecursionLevel* RecursionLevel::CreateLevels(digit_t base_divisor,
                                              uint32_t base_char_count,
@@ -367,17 +378,14 @@ RecursionLevel* RecursionLevel::CreateLevels(digit_t base_divisor,
   Platform* platform = processor->platform();
   RecursionLevel* level =
       new RecursionLevel(base_divisor, base_char_count, platform);
-  // We can stop creating levels when the next level's divisor, which is the
-  // square of the current level's divisor, would be strictly bigger (in terms
-  // of its numeric value) than the input we're formatting. Since computing that
-  // next divisor is expensive, we want to predict the necessity based on bit
-  // lengths. Bit lengths are an imperfect predictor of numeric value, so we
-  // have to be careful:
-  // - since we can't estimate which one of two numbers of equal bit length
-  //   is bigger, we have to aim for a strictly bigger bit length.
-  // - when squaring, the bit length sometimes doubles (e.g. 0b11² == 0b1001),
-  //   but usually we "lose" a bit (e.g. 0b10² == 0b100).
-  while (BitLength(level->divisor_) * 2 - 1 <= target_bit_length) {
+  // We can stop creating levels when {divisor^kTopLevelMultiplier} would be
+  // strictly bigger than the input we're formatting. Squaring can lose at most
+  // one bit per multiplication, so {BitLength(divisor) * k - (k - 1) <=
+  // target_bit_length}, i.e. {BitLength(divisor) <= (target_bit_length - 1) / k
+  // + 1} (for {target_bit_length >= 1}).
+  DCHECK(target_bit_length >= 1);
+  while (static_cast<uint32_t>(BitLength(level->divisor_)) <=
+         (target_bit_length - 1) / kTopLevelMultiplier + 1) {
     RecursionLevel* prev = level;
     level = new RecursionLevel(prev, platform);
     processor->Multiply(level->divisor_, prev->divisor_, prev->divisor_);
@@ -519,23 +527,31 @@ char* ToStringFormatter::ProcessLevel(RecursionLevel* level, Digits chunk,
     DivideSingle(left, right.digits(), chunk, level->divisor_[0]);
     for (uint32_t i = 1; i < right.len(); i++) right[i] = 0;
   } else {
-    ScratchDigits scratch(DivideBarrettScratchSpace(chunk.len()), platform_);
+    uint32_t barrett_len = std::min(chunk.len(), 2 * level->divisor_.len());
     // The top level only computes its inverse when {chunk.len()} is
-    // available. Other levels have precomputed theirs.
-    if (level->is_toplevel_) {
-      level->ComputeInverse(processor_, chunk.len());
+    // available, and reuses it across its repeated divisions.
+    if (level->is_toplevel_ && level->inverse_.len() == 0) {
+      level->ComputeInverse(processor_, barrett_len);
       if (processor_->should_terminate()) return out;
     }
-    Digits inverse = level->GetInverse(chunk.len());
-    processor_->DivideBarrett(left, right, chunk, level->divisor_, inverse,
-                              scratch);
+    ScratchDigits scratch(DivideBarrettScratchSpace(barrett_len), platform_);
+    if (chunk.len() > 2 * level->divisor_.len()) {
+      DCHECK(level->is_toplevel_);
+      Digits inverse = level->GetInverse(2 * level->divisor_.len());
+      processor_->DivideBarrettChunked(left, right, chunk, level->divisor_,
+                                       inverse, scratch);
+    } else {
+      Digits inverse = level->GetInverse(chunk.len());
+      processor_->DivideBarrett(left, right, chunk, level->divisor_, inverse,
+                                scratch);
+    }
     if (processor_->should_terminate()) return out;
   }
   RightShift(right, right, level->leading_zero_shift_);
 #if DEBUG
   Digits left_test = left;
   left_test.Normalize();
-  DCHECK(left_test.len() <= level->divisor_.len());
+  DCHECK(level->is_toplevel_ || left_test.len() <= level->divisor_.len());
 #endif
 
   // Step 5: Recurse.
@@ -547,7 +563,8 @@ char* ToStringFormatter::ProcessLevel(RecursionLevel* level, Digits chunk,
   USE(end_of_right_part);
   // We intentionally don't use {end_of_right_part} here to be prepared for
   // potential future multi-threaded execution.
-  return ProcessLevel(level->next_, left, out - level->char_count_,
+  RecursionLevel* left_level = level->is_toplevel_ ? level : level->next_;
+  return ProcessLevel(left_level, left, out - level->char_count_,
                       is_last_on_level);
 }
 

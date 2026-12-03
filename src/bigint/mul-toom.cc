@@ -48,6 +48,10 @@ void DivideByThree(RWDigits X) {
   }
 }
 
+constexpr uint32_t Toom3ScratchLen(uint32_t max_len) {
+  return 4 * (2 * (DIV_CEIL(max_len, 3) + 1));
+}
+
 }  // namespace
 
 #if DEBUG
@@ -58,7 +62,8 @@ void DivideByThree(RWDigits X) {
 #define MARK_INVALID(D) (void(0))
 #endif
 
-void ProcessorImpl::Toom3Main(RWDigits Z, Digits X, Digits Y) {
+void ProcessorImpl::Toom3Main(RWDigits Z, Digits X, Digits Y,
+                              RWDigits scratch) {
   DCHECK(Z.len() >= X.len() + Y.len());
   // Phase 1: Splitting.
   uint32_t i = DIV_CEIL(std::max(X.len(), Y.len()), 3);
@@ -69,10 +74,10 @@ void ProcessorImpl::Toom3Main(RWDigits Z, Digits X, Digits Y) {
   Digits Y1(Y, i, i);
   Digits Y2(Y, 2 * i, i);
 
-  // Temporary storage.
+  // Caller-supplied temporary storage.
   uint32_t p_len = i + 1;      // For all px, qx below.
   uint32_t r_len = 2 * p_len;  // For all r_x, Rx below.
-  Storage temp_storage(4 * r_len, platform());
+  DCHECK(scratch.len() >= Toom3ScratchLen(std::max(X.len(), Y.len())));
   // We will use the same variable names as the Wikipedia article, as much as
   // C++ lets us: our "p_m1" is their "p(-1)" etc. For consistency with other
   // algorithms, we use X and Y where Wikipedia uses m and n.
@@ -88,7 +93,7 @@ void ProcessorImpl::Toom3Main(RWDigits Z, Digits X, Digits Y) {
   //
   // This requires interleaving phases 2 and 3 a bit: after computing
   // r_1 = p_1 * q_1, we can reuse p_1's storage for p_m2, and so on.
-  digit_t* t = temp_storage.get();
+  digit_t* t = scratch.digits();
   RWDigits po(t, p_len);
   RWDigits qo(t + p_len, p_len);
   RWDigits p_1(t + r_len, p_len);
@@ -200,22 +205,42 @@ void ProcessorImpl::Toom3Main(RWDigits Z, Digits X, Digits Y) {
   AddAndReturnOverflow(Z + 4 * i, R4);
 }
 
+void ProcessorImpl::ToomChunk(RWDigits Z, Digits X, Digits Y,
+                              RWDigits scratch) {
+  X.Normalize();
+  if (X.len() == 0) return Z.Clear();
+  if (X.len() < Y.len() &&
+      (X.len() < config::kToomThreshold || X.len() <= Y.len() / 2)) {
+    return Multiply(Z, Y, X);
+  }
+  Toom3Main(Z, X, Y, scratch);
+}
+
 void ProcessorImpl::MultiplyToomCook(RWDigits Z, Digits X, Digits Y) {
   DCHECK(X.len() >= Y.len());
+  DCHECK(Z.len() >= X.len() + Y.len());
   uint32_t k = Y.len();
-  // TODO(jkummerow): Would it be a measurable improvement to share the
-  // scratch memory for several invocations?
+  // scratch_len + 2 * k <= ~4.67 * k + 14 fits in uint32_t.
+  static_assert(kMaxNumDigits <= UINT32_MAX / 5);
+  uint32_t scratch_len = Toom3ScratchLen(k);
+  if (X.len() == k) {
+    ScratchDigits scratch(scratch_len, platform());
+    Toom3Main(Z, X, Y, scratch);
+    return;
+  }
+  ScratchDigits storage(scratch_len + 2 * k, platform());
+  RWDigits scratch(storage, 0, scratch_len);
+  RWDigits T(storage, scratch_len, 2 * k);
   Digits X0(X, 0, k);
-  Toom3Main(Z, X0, Y);
-  if (X.len() > Y.len()) {
-    ScratchDigits T(2 * k, platform());
-    for (uint32_t i = k; i < X.len(); i += k) {
-      Digits Xi(X, i, k);
-      // TODO(jkummerow): would it be a measurable improvement to craft a
-      // "ToomChunk" method in the style of {KaratsubaChunk}?
-      Toom3Main(T, Xi, Y);
-      AddAndReturnOverflow(Z + i, T);  // Can't overflow.
-    }
+  ToomChunk(Z, X0, Y, scratch);
+  for (uint32_t i = k; i < X.len(); i += k) {
+    if (should_terminate()) return;
+    Digits Xi(X, i, k);
+    Xi.Normalize();
+    if (Xi.len() == 0) continue;
+    RWDigits Ti(T, 0, Xi.len() + k);
+    ToomChunk(Ti, Xi, Y, scratch);
+    AddAndReturnOverflow(Z + i, Ti);  // Can't overflow.
   }
 }
 

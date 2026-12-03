@@ -33,7 +33,8 @@ class ProcessorImpl : public Processor {
 
 #if V8_ADVANCED_BIGINT_ALGORITHMS
   void MultiplyToomCook(RWDigits Z, Digits X, Digits Y);
-  void Toom3Main(RWDigits Z, Digits X, Digits Y);
+  void ToomChunk(RWDigits Z, Digits X, Digits Y, RWDigits scratch);
+  void Toom3Main(RWDigits Z, Digits X, Digits Y, RWDigits scratch);
 
   void MultiplyFFT(RWDigits Z, Digits X, Digits Y);
 

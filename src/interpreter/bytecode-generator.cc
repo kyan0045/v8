@@ -208,7 +208,8 @@ class V8_NODISCARD BytecodeGenerator::ControlScope::DeferredCommands final {
         static_cast<int>(TryFinallyContinuationToken::kRethrowToken) == 0);
     deferred_.push_back(
         {CMD_RETHROW, nullptr,
-         static_cast<int>(TryFinallyContinuationToken::kRethrowToken)});
+         static_cast<int>(TryFinallyContinuationToken::kRethrowToken),
+         kNoSourcePosition});
   }
 
   // One recorded control-flow command.
@@ -216,18 +217,29 @@ class V8_NODISCARD BytecodeGenerator::ControlScope::DeferredCommands final {
     Command command;       // The command type being applied on this path.
     Statement* statement;  // The target statement for the command or {nullptr}.
     int token;             // A token identifying this particular path.
+    int source_position;   // The position of the Return emitted when applying
+                           // the command, or {kNoSourcePosition}.
   };
 
   // Records a control-flow command while entering the finally-block. This also
   // generates a new dispatch token that identifies one particular path. This
   // expects the result to be in the accumulator.
-  void RecordCommand(Command command, Statement* statement) {
+  //
+  // All returns share one token, and so one Return emitted after the
+  // finally-block. It takes the position of the last return recorded with one,
+  // so that it is a break location: without it, stepping out of the function
+  // never pauses in the caller.
+  void RecordCommand(Command command, Statement* statement,
+                     int source_position) {
     int token = GetTokenForCommand(command, statement);
 
     DCHECK_LT(token, deferred_.size());
     DCHECK_EQ(deferred_[token].command, command);
     DCHECK_EQ(deferred_[token].statement, statement);
     DCHECK_EQ(deferred_[token].token, token);
+    if (source_position != kNoSourcePosition) {
+      deferred_[token].source_position = source_position;
+    }
 
     if (CommandUsesAccumulator(command)) {
       builder()->StoreAccumulatorInRegister(result_register_);
@@ -254,7 +266,7 @@ class V8_NODISCARD BytecodeGenerator::ControlScope::DeferredCommands final {
   // expects the exception to be in the accumulator.
   void RecordHandlerReThrowPath() {
     // The accumulator contains the exception object.
-    RecordCommand(CMD_RETHROW, nullptr);
+    RecordCommand(CMD_RETHROW, nullptr, kNoSourcePosition);
   }
 
   // Records the dispatch token to be used to identify the implicit fall-through
@@ -283,7 +295,7 @@ class V8_NODISCARD BytecodeGenerator::ControlScope::DeferredCommands final {
       builder()->LoadAccumulatorWithRegister(result_register_);
     }
     execution_control()->PerformCommand(entry.command, entry.statement,
-                                        kNoSourcePosition);
+                                        entry.source_position);
   }
 
   // Applies all recorded control-flow commands after the finally-block again.
@@ -393,7 +405,7 @@ class V8_NODISCARD BytecodeGenerator::ControlScope::DeferredCommands final {
 
   int GetNewTokenForCommand(Command command, Statement* statement) {
     int token = static_cast<int>(deferred_.size());
-    deferred_.push_back({command, statement, token});
+    deferred_.push_back({command, statement, token, kNoSourcePosition});
     return token;
   }
 
@@ -672,12 +684,9 @@ class BytecodeGenerator::ControlScopeForTryFinally final
       case CMD_ASYNC_RETURN:
       case CMD_RETHROW:
         PopContextToExpectedDepth();
-        // We don't record source_position here since we don't generate return
-        // bytecode right here and will generate it later as part of finally
-        // block. Each return bytecode generated in finally block will get own
-        // return source position from corresponded return statement or we'll
-        // use end of function if no return statement is presented.
-        commands_->RecordCommand(command, statement);
+        // The Return for a return command is emitted after the finally-block,
+        // when the command is applied; record its position for that.
+        commands_->RecordCommand(command, statement, source_position);
         try_finally_builder_->LeaveTry();
         return true;
     }
@@ -1033,7 +1042,7 @@ class BytecodeGenerator::TopLevelDeclarationsBuilder final : public ZoneObject {
         }
       }
     }
-    DCHECK_EQ(array_index, data->ulength().value());
+    DCHECK_EQ(array_index, data->length().value());
     return data;
   }
 
@@ -2156,6 +2165,7 @@ void BytecodeGenerator::AllocateTopLevelRegisters() {
 }
 
 void BytecodeGenerator::BuildGeneratorPrologue() {
+  static_assert(Bytecodes::kSwitchOnGeneratorStateIsFirstBytecode);
   DCHECK_GT(info()->literal()->suspend_count(), 0);
   generator_jump_table_ =
       builder()->AllocateJumpTable(info()->literal()->suspend_count(), 0);
@@ -4223,17 +4233,21 @@ void BytecodeGenerator::BuildInstanceMemberInitialization(Register constructor,
   FeedbackSlot slot = feedback_spec()->AddLoadICSlot();
   BytecodeLabel done;
 
+  builder()->LoadClassFieldsInitializer(constructor, feedback_index(slot));
+  // A class constructor only gets here if its class has instance members, and
+  // the class definition installs the initializer before the constructor
+  // becomes reachable. Arrow functions and eval calling super() can't know
+  // statically whether there is one.
+  const bool may_be_undefined = !IsClassConstructor(info()->literal()->kind());
+  DCHECK_IMPLIES(!may_be_undefined,
+                 info()->literal()->requires_instance_members_initializer());
+  if (may_be_undefined) builder()->JumpIfUndefined(&done);
   builder()
-      ->LoadClassFieldsInitializer(constructor, feedback_index(slot))
-      // TODO(gsathya): This jump can be elided for the base
-      // constructor and derived constructor. This is only required
-      // when called from an arrow function.
-      .JumpIfUndefined(&done)
-      .StoreAccumulatorInRegister(initializer)
+      ->StoreAccumulatorInRegister(initializer)
       .MoveRegister(instance, args[0])
       .CallProperty(initializer, args,
-                    feedback_index(feedback_spec()->AddCallICSlot()))
-      .Bind(&done);
+                    feedback_index(feedback_spec()->AddCallICSlot()));
+  if (may_be_undefined) builder()->Bind(&done);
 }
 
 void BytecodeGenerator::VisitNativeFunctionLiteral(
@@ -4253,6 +4267,21 @@ void BytecodeGenerator::VisitConditionalChain(ConditionalChain* expr) {
       builder(), block_coverage_builder_, expr,
       expr->conditional_chain_length());
 
+  TestResultScope* test_result =
+      execution_result()->IsTest() ? execution_result()->AsTest() : nullptr;
+
+  // When only the truthiness of the chain result is needed, test each arm
+  // directly against the outer labels instead of materializing a value.
+  auto visit_arm = [&](Expression* arm, bool is_tail) {
+    if (test_result != nullptr) {
+      VisitForTest(
+          arm, test_result->then_labels(), test_result->else_labels(),
+          is_tail ? test_result->fallthrough() : TestFallthrough::kNone);
+    } else {
+      VisitForAccumulatorValue(arm);
+    }
+  };
+
   HoleCheckElisionMergeScope merge_elider(this);
   {
     bool should_visit_else_expression = true;
@@ -4263,7 +4292,7 @@ void BytecodeGenerator::VisitConditionalChain(ConditionalChain* expr) {
         should_visit_else_expression = false;
         HoleCheckElisionMergeScope::Branch branch(merge_elider);
         conditional_builder.ThenAt(i);
-        VisitForAccumulatorValue(expr->then_expression_at(i));
+        visit_arm(expr->then_expression_at(i), true);
         break;
       } else if (expr->condition_at(i)->ToBooleanIsFalse()) {
         // Generate else block unconditionally by skipping the then block.
@@ -4276,9 +4305,11 @@ void BytecodeGenerator::VisitConditionalChain(ConditionalChain* expr) {
         {
           HoleCheckElisionMergeScope::Branch branch(merge_elider);
           conditional_builder.ThenAt(i);
-          VisitForAccumulatorValue(expr->then_expression_at(i));
+          visit_arm(expr->then_expression_at(i), false);
         }
-        conditional_builder.JumpToEnd();
+        if (test_result == nullptr) {
+          conditional_builder.JumpToEnd();
+        }
         {
           HoleCheckElisionMergeScope::Branch branch(merge_elider);
           conditional_builder.ElseAt(i);
@@ -4287,10 +4318,13 @@ void BytecodeGenerator::VisitConditionalChain(ConditionalChain* expr) {
     }
 
     if (should_visit_else_expression) {
-      VisitForAccumulatorValue(expr->else_expression());
+      visit_arm(expr->else_expression(), true);
     }
   }
   merge_elider.Merge();
+  if (test_result != nullptr) {
+    test_result->SetResultConsumedByTest();
+  }
 }
 
 void BytecodeGenerator::VisitConditional(Conditional* expr) {
@@ -4300,11 +4334,41 @@ void BytecodeGenerator::VisitConditional(Conditional* expr) {
   if (expr->condition()->ToBooleanIsTrue()) {
     // Generate then block unconditionally as always true.
     conditional_builder.Then();
-    VisitForAccumulatorValue(expr->then_expression());
+    if (execution_result()->IsTest()) {
+      VisitInSameTestExecutionScope(expr->then_expression());
+    } else {
+      VisitForAccumulatorValue(expr->then_expression());
+    }
   } else if (expr->condition()->ToBooleanIsFalse()) {
     // Generate else block unconditionally if it exists.
     conditional_builder.Else();
-    VisitForAccumulatorValue(expr->else_expression());
+    if (execution_result()->IsTest()) {
+      VisitInSameTestExecutionScope(expr->else_expression());
+    } else {
+      VisitForAccumulatorValue(expr->else_expression());
+    }
+  } else if (execution_result()->IsTest()) {
+    TestResultScope* test_result = execution_result()->AsTest();
+    VisitForTest(expr->condition(), conditional_builder.then_labels(),
+                 conditional_builder.else_labels(), TestFallthrough::kThen);
+
+    HoleCheckElisionMergeScope merge_elider(this);
+    conditional_builder.Then();
+    {
+      HoleCheckElisionMergeScope::Branch branch_elider(merge_elider);
+      VisitForTest(expr->then_expression(), test_result->then_labels(),
+                   test_result->else_labels(), TestFallthrough::kNone);
+    }
+
+    conditional_builder.Else();
+    {
+      HoleCheckElisionMergeScope::Branch branch_elider(merge_elider);
+      VisitForTest(expr->else_expression(), test_result->then_labels(),
+                   test_result->else_labels(), test_result->fallthrough());
+    }
+
+    merge_elider.Merge();
+    test_result->SetResultConsumedByTest();
   } else {
     VisitForTest(expr->condition(), conditional_builder.then_labels(),
                  conditional_builder.else_labels(), TestFallthrough::kThen);
@@ -4710,7 +4774,7 @@ void BytecodeGenerator::BuildFillArrayWithIterator(
       .StoreInArrayLiteral(array, index, feedback_index(element_slot))
       // index++
       .LoadAccumulatorWithRegister(index)
-      .UnaryOperation(Token::kInc, kFeedbackIsEmbedded)
+      .UnaryOperation(Token::kInc)
       .StoreAccumulatorInRegister(index);
   loop_builder.BindContinueTarget();
 }
@@ -4802,18 +4866,24 @@ void BytecodeGenerator::BuildCreateArrayLiteral(
     // below).
     DCHECK_EQ(current, elements->begin());
     int array_index = 0;
-    for (; current != first_spread_or_end; ++current, array_index++) {
-      Expression* subexpr = *current;
-      DCHECK(!subexpr->IsSpread());
-      // Skip the constants.
-      if (subexpr->IsCompileTimeValue()) continue;
+    if (array_literal_builder->is_simple()) {
+      // Fast path: all elements of simple literals are in the boilerplate.
+      DCHECK_EQ(first_spread_or_end, end);
+      current = end;
+    } else {
+      for (; current != first_spread_or_end; ++current, array_index++) {
+        Expression* subexpr = *current;
+        DCHECK(!subexpr->IsSpread());
+        // Skip the constants.
+        if (subexpr->IsCompileTimeValue()) continue;
 
-      builder()
-          ->LoadLiteral(Smi::FromInt(array_index))
-          .StoreAccumulatorInRegister(index);
-      VisitForAccumulatorValue(subexpr);
-      builder()->StoreInArrayLiteral(array, index,
-                                     feedback_index(element_slot.Get()));
+        builder()
+            ->LoadLiteral(Smi::FromInt(array_index))
+            .StoreAccumulatorInRegister(index);
+        VisitForAccumulatorValue(subexpr);
+        builder()->StoreInArrayLiteral(array, index,
+                                       feedback_index(element_slot.Get()));
+      }
     }
 
     if (current != end) {
@@ -4854,7 +4924,7 @@ void BytecodeGenerator::BuildCreateArrayLiteral(
       // Only increase the index if we are not the last element.
       if (current + 1 != end) {
         builder()
-            ->UnaryOperation(Token::kInc, kFeedbackIsEmbedded)
+            ->UnaryOperation(Token::kInc)
             .StoreAccumulatorInRegister(index);
       }
     } else {
@@ -4863,7 +4933,7 @@ void BytecodeGenerator::BuildCreateArrayLiteral(
       auto length = ast_string_constants()->length_string();
       builder()
           ->LoadAccumulatorWithRegister(index)
-          .UnaryOperation(Token::kInc, kFeedbackIsEmbedded)
+          .UnaryOperation(Token::kInc)
           .StoreAccumulatorInRegister(index)
           .SetNamedProperty(array, length, feedback_index(length_slot.Get()),
                             LanguageMode::kStrict);
@@ -6374,6 +6444,8 @@ void BytecodeGenerator::BuildSuspendPoint(int position) {
   if (builder()->RemainderOfBlockIsDead()) {
     return;
   }
+  static_assert(Bytecodes::kSwitchOnGeneratorStateIsFirstBytecode);
+  DCHECK_NOT_NULL(generator_jump_table_);
   const int suspend_id = suspend_count_++;
 
   RegisterList registers = register_allocator()->AllLiveRegisters();
@@ -6387,7 +6459,7 @@ void BytecodeGenerator::BuildSuspendPoint(int position) {
   builder()->Bind(generator_jump_table_, suspend_id);
 
   // Clobbers all registers and sets the accumulator to the
-  // [[input_or_debug_pos]] slot of the generator object.
+  // [[input]] slot of the generator object.
   builder()->ResumeGenerator(generator_object(), registers);
 }
 
@@ -7143,12 +7215,18 @@ void BytecodeGenerator::VisitKeyedSuperPropertyLoad(Property* property,
 
 template <typename ExpressionFunc>
 void BytecodeGenerator::BuildOptionalChain(ExpressionFunc expression_func) {
+  BuildOptionalChain(expression_func, [this]() { builder()->LoadUndefined(); });
+}
+
+template <typename ExpressionFunc, typename ElseFunc>
+void BytecodeGenerator::BuildOptionalChain(ExpressionFunc expression_func,
+                                           ElseFunc else_func) {
   BytecodeLabel done;
   OptionalChainNullLabelScope label_scope(this);
   expression_func();
   builder()->Jump(&done);
   label_scope.labels()->Bind(builder());
-  builder()->LoadUndefined();
+  else_func();
   builder()->Bind(&done);
 }
 
@@ -7299,10 +7377,15 @@ void BytecodeGenerator::VisitCall(Call* expr) {
     case Call::PRIVATE_OPTIONAL_CHAIN_CALL: {
       OptionalChain* chain = callee_expr->AsOptionalChain();
       Property* property = chain->expression()->AsProperty();
-      BuildOptionalChain([&]() {
-        VisitAndPushIntoRegisterList(property->obj(), &args);
-        VisitPropertyLoad(args.last_register(), property);
-      });
+      BuildOptionalChain(
+          [&]() {
+            VisitAndPushIntoRegisterList(property->obj(), &args);
+            VisitPropertyLoad(args.last_register(), property);
+          },
+          [&]() {
+            builder()->LoadUndefined().StoreAccumulatorInRegister(
+                args.last_register());
+          });
       builder()->StoreAccumulatorInRegister(callee);
       break;
     }
@@ -7675,7 +7758,7 @@ void BytecodeGenerator::VisitCallRuntime(CallRuntime* expr) {
   // Evaluate all arguments to the runtime call.
   RegisterList args = register_allocator()->NewGrowableRegisterList();
   VisitArguments(expr->arguments(), &args);
-  Runtime::FunctionId function_id = expr->function()->function_id;
+  Runtime::FunctionId function_id = expr->function()->function_id();
   builder()->CallRuntime(function_id, args);
 }
 
@@ -7743,16 +7826,11 @@ void BytecodeGenerator::VisitUnaryOperation(UnaryOperation* expr) {
       VisitDelete(expr);
       break;
     case Token::kAdd:
-      VisitForAccumulatorValue(expr->expression());
-      builder()->SetExpressionPosition(expr);
-      builder()->UnaryOperation(
-          expr->op(), feedback_index(feedback_spec()->AddBinaryOpICSlot()));
-      break;
     case Token::kSub:
     case Token::kBitNot:
       VisitForAccumulatorValue(expr->expression());
       builder()->SetExpressionPosition(expr);
-      builder()->UnaryOperation(expr->op(), kFeedbackIsEmbedded);
+      builder()->UnaryOperation(expr->op());
       break;
     default:
       UNREACHABLE();
@@ -7968,18 +8046,15 @@ void BytecodeGenerator::VisitCountOperation(CountOperation* expr) {
 
   if (is_postfix) {
     // Save result for postfix expressions.
-    FeedbackSlot count_slot = feedback_spec()->AddBinaryOpICSlot();
     old_value = register_allocator()->NewRegister();
     // Convert old value into a number before saving it.
     // TODO(ignition): Think about adding proper PostInc/PostDec bytecodes
     // instead of this ToNumeric + Inc/Dec dance.
-    builder()
-        ->ToNumeric(feedback_index(count_slot))
-        .StoreAccumulatorInRegister(old_value);
+    builder()->ToNumeric().StoreAccumulatorInRegister(old_value);
   }
 
   // Perform +1/-1 operation.
-  builder()->UnaryOperation(expr->op(), kFeedbackIsEmbedded);
+  builder()->UnaryOperation(expr->op());
 
   // Store the value.
   builder()->SetExpressionPosition(expr);

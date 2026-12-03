@@ -79,17 +79,6 @@ class MutablePage : public BasePage {
 
   void SetOldGenerationPageFlags(MarkingMode marking_mode);
   void SetYoungGenerationPageFlags(MarkingMode marking_mode);
-  V8_INLINE void SetMajorGCInProgress();
-  V8_INLINE void ResetMajorGCInProgress();
-  bool IsOnlyOldOrMajorMarkingOn() const {
-#if V8_ENABLE_STICKY_MARK_BITS_BOOL
-    DCHECK(v8_flags.sticky_mark_bits);
-    return trusted_main_thread_flags_ &
-           MemoryChunk::kIsOnlyOldOrMajorGCInProgressMask;
-#else
-    UNREACHABLE();
-#endif
-  }
   V8_INLINE void ClearFlagsNonExecutable(MemoryChunk::MainThreadFlags flags);
   V8_INLINE void SetFlagsNonExecutable(
       MemoryChunk::MainThreadFlags flags,
@@ -155,12 +144,22 @@ class MutablePage : public BasePage {
   }
   bool ContainsAnySlots() const;
 
-  V8_EXPORT_PRIVATE SlotSet* AllocateSlotSet(RememberedSetType type);
   // Not safe to be called concurrently.
   void ReleaseSlotSet(RememberedSetType type);
-  TypedSlotSet* AllocateTypedSlotSet(RememberedSetType type);
   // Not safe to be called concurrently.
   void ReleaseTypedSlotSet(RememberedSetType type);
+
+  // Whether this page is in the heap's list of pages that may contain
+  // old-to-new slots (see Heap::CollectPagesWithOldToNewSlots()).
+  bool is_in_old_to_new_pages() const {
+    return in_old_to_new_pages_.load(std::memory_order_relaxed);
+  }
+  void set_is_in_old_to_new_pages(bool value) {
+    in_old_to_new_pages_.store(value, std::memory_order_relaxed);
+  }
+  bool TrySetInOldToNewPages() {
+    return !in_old_to_new_pages_.exchange(true, std::memory_order_relaxed);
+  }
 
   template <RememberedSetType type>
   SlotSet* ExtractSlotSet() {
@@ -275,6 +274,9 @@ class MutablePage : public BasePage {
   // chunk is about to be freed.
   void ReleaseAllAllocatedMemory();
 
+  V8_EXPORT_PRIVATE SlotSet* AllocateSlotSet(RememberedSetType type);
+  TypedSlotSet* AllocateTypedSlotSet(RememberedSetType type);
+
   template <RememberedSetType type, AccessMode access_mode = AccessMode::ATOMIC>
   void set_slot_set(SlotSet* slot_set) {
     if (access_mode == AccessMode::ATOMIC) {
@@ -308,11 +310,7 @@ class MutablePage : public BasePage {
   // concurrently.
   MarkingProgressTracker marking_progress_tracker_;
 
-  // Count of bytes marked black on page. With sticky mark-bits, the counter
-  // represents the size of the old objects allocated on the page. This is
-  // handy, since this counter is then used when starting sweeping to set the
-  // approximate allocated size on the space (before it gets refined due to
-  // right/left-trimming or slack tracking).
+  // Count of bytes marked black on page.
   std::atomic<intptr_t> live_byte_count_{0};
 
   std::atomic<ConcurrentSweepingState> concurrent_sweeping_{
@@ -348,6 +346,10 @@ class MutablePage : public BasePage {
   base::Mutex mutex_;
   base::Mutex object_mutex_;
 
+  // Set while this page is in the heap's list of pages that may contain
+  // old-to-new slots.
+  std::atomic<bool> in_old_to_new_pages_{false};
+
  private:
   V8_INLINE void RawSetTrustedAndUntrustedFlags(
       MemoryChunk::MainThreadFlags new_flags);
@@ -369,15 +371,13 @@ class MutablePage : public BasePage {
   // For ReleaseAllAllocatedMemory().
   friend class MemoryAllocator;
   friend class MemoryPool;
-  // For set_typed_slot_set().
+  // For slot set allocation and setters.
   template <RememberedSetType>
   friend class RememberedSet;
   // For MarkingBitmapOffset().
-  friend class CodeStubAssembler;
-  friend class MacroAssembler;
   friend class MarkingBitmap;
   friend class TestWithBitmap;
-  // For SlotSetOffset().
+  // For SlotSetOffset(), MarkingBitmapOffset().
   friend class WriteBarrierCodeStubAssembler;
 };
 

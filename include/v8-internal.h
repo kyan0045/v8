@@ -441,6 +441,9 @@ constexpr uint64_t kCppHeapPointerTagMask =
     << kCppHeapPointerTagShift;
 
 #ifdef V8_COMPRESS_POINTERS
+#if V8_TARGET_ARCH_X64 && V8_SUPPORT_LA57
+#define V8_COMPRESS_CPPHEAP_POINTERS 1
+#endif  // V8_TARGET_ARCH_X64 && V8_SUPPORT_LA57
 // CppHeapPointers use a dedicated pointer table. These constants control the
 // size and layout of the table. See the corresponding constants for the
 // external pointer table for further details.
@@ -706,16 +709,19 @@ enum ExternalPointerTag : uint16_t {
   kFirstEmbedderDataTag,
   kLastEmbedderDataTag = kFirstEmbedderDataTag + V8_EMBEDDER_DATA_TAG_COUNT - 1,
 
+  // External pointers using these tags may live in read-only objects (e.g. via
+  // read-only promotion), see IsMaybeReadOnlyExternalPointerType.
+  kFirstMaybeReadOnlyExternalPointerTag,
+
   // Placeholders for pointers store in v8::External.
-  kFirstExternalTypeTag,
+  kFirstExternalTypeTag = kFirstMaybeReadOnlyExternalPointerTag,
   kLastExternalTypeTag =
       kFirstExternalTypeTag + V8_EXTERNAL_POINTER_TAG_COUNT - 1,
   // This tag is used when a fast-api callback as a parameter of type
   // `kPointer`. The V8 fast API is only able to use this generic tag, and is
   // therefore not supposed to be used in Chrome.
   kFastApiExternalTypeTag = kLastExternalTypeTag,
-  kFirstMaybeReadOnlyExternalPointerTag,
-  kFunctionTemplateInfoCallbackTag = kFirstMaybeReadOnlyExternalPointerTag,
+  kFunctionTemplateInfoCallbackTag,
   kAccessorInfoGetterTag,
   kAccessorInfoSetterTag,
 
@@ -936,13 +942,6 @@ constexpr bool kAllCodeObjectsLiveInTrustedSpace =
     kRuntimeGeneratedCodeObjectsLiveInTrustedSpace &&
     kBuiltinCodeObjectsLiveInTrustedSpace;
 
-// {obj} must be the raw tagged pointer representation of a HeapObject
-// that's guaranteed to never be in ReadOnlySpace.
-V8_DEPRECATE_SOON(
-    "Use GetCurrentIsolate() instead, which is guaranteed to return the same "
-    "isolate since https://crrev.com/c/6458560.")
-V8_EXPORT internal::Isolate* IsolateFromNeverReadOnlySpaceObject(Address obj);
-
 // Returns if we need to throw when an error occurs. This infers the language
 // mode based on the current context and the closure. This returns true if the
 // language mode is strict.
@@ -1000,10 +999,12 @@ class Internals {
       kJSObjectHeaderSize + kApiTaggedSize;
 #endif  // !V8_COMPRESS_POINTERS
   static const int kFixedArrayHeaderSize = 2 * kApiTaggedSize;
-  static const int kEmbedderDataArrayHeaderSize = 2 * kApiTaggedSize;
   static const int kEmbedderDataSlotSize = 2 * kApiTaggedSize;
   static const int kEmbedderDataSlotCppHeapPointerOffset = kApiTaggedSize;
-  static const int kNativeContextEmbedderDataOffset = 6 * kApiTaggedSize;
+  // Context has a FixedArray header (map + length) plus 3 common context slots
+  // (scope_info, previous, extension) before the inlined embedder data slots.
+  static const int kNativeContextEmbedderDataOffset =
+      kFixedArrayHeaderSize + 3 * kApiTaggedSize;
   static const int kStringRepresentationAndEncodingMask = 0x0f;
   static const int kStringEncodingMask = 0x8;
   static const int kExternalTwoByteRepresentationTag = 0x02;
@@ -1075,13 +1076,15 @@ class Internals {
 #ifdef V8_COMPRESS_POINTERS
   static const int kIsolateExternalPointerTableOffset =
       kIsolateEmbedderDataOffset + kNumIsolateDataSlots * kApiSystemPointerSize;
-  static const int kIsolateSharedExternalPointerTableAddressOffset =
+  static const int kIsolateCppHeapCageBaseOffset =
       kIsolateExternalPointerTableOffset + kExternalEntityTableSize;
   static const int kIsolateCppHeapPointerTableOffset =
-      kIsolateSharedExternalPointerTableAddressOffset + kApiSystemPointerSize;
+      kIsolateCppHeapCageBaseOffset + kApiSystemPointerSize;
+  static const int kIsolateSharedExternalPointerTableAddressOffset =
+      kIsolateCppHeapPointerTableOffset + kExternalEntityTableSize;
 #ifdef V8_ENABLE_SANDBOX
   static const int kIsolateTrustedCageBaseOffset =
-      kIsolateCppHeapPointerTableOffset + kExternalEntityTableSize;
+      kIsolateSharedExternalPointerTableAddressOffset + kApiSystemPointerSize;
   static const int kIsolateTrustedPointerTableOffset =
       kIsolateTrustedCageBaseOffset + kApiSystemPointerSize;
   static const int kIsolateSharedTrustedPointerTableAddressOffset =
@@ -1092,7 +1095,7 @@ class Internals {
       kIsolateTrustedPointerPublishingScopeOffset + kApiSystemPointerSize;
 #else
   static const int kIsolateJSDispatchTableOffset =
-      kIsolateCppHeapPointerTableOffset + kExternalEntityTableSize;
+      kIsolateSharedExternalPointerTableAddressOffset + kApiSystemPointerSize;
 #endif  // V8_ENABLE_SANDBOX
 #else
   static const int kIsolateJSDispatchTableOffset =
@@ -1154,7 +1157,7 @@ class Internals {
 
     // Use 0 for kStringMapLowerBound since string maps are the first maps.
     static constexpr Tagged_t kStringMapLowerBound = 0;
-    static constexpr Tagged_t kStringMapUpperBound = 0x425;
+    static constexpr Tagged_t kStringMapUpperBound = 0x385;
 
 #define PLUSONE(...) +1
     static constexpr size_t kNumberOfExportedStaticRoots =
@@ -1388,6 +1391,12 @@ class Internals {
   }
 
 #ifdef V8_COMPRESS_POINTERS
+  V8_INLINE static Address GetCppHeapCageBase(v8::Isolate* isolate) {
+    Address addr =
+        reinterpret_cast<Address>(isolate) + kIsolateCppHeapCageBaseOffset;
+    return *reinterpret_cast<Address*>(addr);
+  }
+
   V8_INLINE static Address* GetExternalPointerTableBase(v8::Isolate* isolate) {
     Address addr = reinterpret_cast<Address>(isolate) +
                    kIsolateExternalPointerTableOffset +
@@ -1894,5 +1903,43 @@ void PrintPropertyCallbackInfo(void* property_callback_info);
 
 }  // namespace internal
 }  // namespace v8
+
+// Customize `std::pointer_traits::to_address` for contiguous `WrappedIterator`s
+// so `std::to_address` (used by `std::span` and contiguous range algorithms)
+// forwards to the underlying iterator instead of calling `operator->()`, which
+// is undefined on past-the-end (`end()`) iterators and traps under hardened
+// bounded-iterator standard library implementations.
+template <std::contiguous_iterator Iterator, typename ElementType>
+struct std::pointer_traits<
+    v8::internal::WrappedIterator<Iterator, ElementType>> {
+  using pointer = v8::internal::WrappedIterator<Iterator, ElementType>;
+  using element_type = std::remove_reference_t<typename pointer::reference>;
+  using difference_type = typename pointer::difference_type;
+
+  static constexpr element_type* to_address(const pointer& it) noexcept {
+    auto* addr = std::to_address(it.base());
+    using raw_element = std::remove_pointer_t<decltype(addr)>;
+    static_assert(sizeof(raw_element) == sizeof(element_type));
+    if constexpr (std::is_same_v<std::remove_cv_t<raw_element>,
+                                 std::remove_cv_t<element_type>>) {
+      return addr;
+    } else {
+      static_assert(std::is_base_of_v<element_type, raw_element>);
+      static_assert(std::is_standard_layout_v<raw_element>);
+      static_assert(!std::is_empty_v<element_type>);
+      // `reinterpret_cast` is disallowed in constant expressions, so fall back
+      // to the implicit upcast (valid for dereferenceable and null pointers).
+      if (std::is_constant_evaluated()) {
+        return addr;
+      }
+      // `addr` may be a past-the-end (`end()`) pointer, where a `Derived*` ->
+      // `Base*` upcast is undefined behavior (`-fsanitize=object-size`). Since
+      // `Derived` is standard-layout and inherits from non-empty `Base`,
+      // `Derived` has no non-static data members of its own, so `Derived` and
+      // its `Base` subobject are pointer-interconvertible.
+      return reinterpret_cast<element_type*>(addr);
+    }
+  }
+};
 
 #endif  // INCLUDE_V8_INTERNAL_H_

@@ -268,7 +268,7 @@ ExternalReference ExternalReference::Create(Runtime::FunctionId id) {
 // static
 ExternalReference ExternalReference::Create(const Runtime::Function* f) {
   return ExternalReference(
-      Redirect(f->entry, BuiltinCallTypeForResultSize(f->result_size)));
+      Redirect(f->entry(), BuiltinCallTypeForResultSize(f->result_size)));
 }
 
 // static
@@ -689,7 +689,7 @@ class GCedBuffer final : public cppgc::GarbageCollected<GCedBuffer> {
 
 void* allocate_buffer_impl(Isolate* isolate, uint32_t size) {
   void* result = cppgc::MakeGarbageCollected<GCedBuffer>(
-      isolate->heap()->cpp_heap()->GetAllocationHandle(),
+      isolate->heap()->v8_cpp_heap()->GetAllocationHandle(),
       cppgc::AdditionalBytes(size));
   CHECK_NOT_NULL(result);
 #ifdef V8_ENABLE_SANDBOX_HARDWARE_SUPPORT
@@ -1491,10 +1491,6 @@ ExternalReference ExternalReference::binary_operation_feedback_encode_table() {
       BinaryOperationFeedback::GetFeedbackEncodeTableAddress());
 }
 
-ExternalReference ExternalReference::promise_hook_address(Isolate* isolate) {
-  return ExternalReference(isolate->promise_hook_address());
-}
-
 ExternalReference ExternalReference::async_event_delegate_address(
     Isolate* isolate) {
   return ExternalReference(isolate->async_event_delegate_address());
@@ -1512,7 +1508,7 @@ ExternalReference ExternalReference::debug_hook_on_function_call_address(
 ExternalReference ExternalReference::runtime_function_table_address(
     Isolate* isolate) {
   return ExternalReference(
-      const_cast<Runtime::Function*>(Runtime::RuntimeFunctionTable(isolate)));
+      const_cast<Address*>(Runtime::RuntimeFunctionTable(isolate)));
 }
 
 static Address InvalidatePrototypeChainsWrapper(Address raw_map) {
@@ -1893,7 +1889,7 @@ std::ostream& operator<<(std::ostream& os, ExternalReference reference) {
   } else {
     const Runtime::Function* fn =
         Runtime::FunctionForEntry(reference.address());
-    if (fn) os << " <" << fn->name << ".entry>";
+    if (fn) os << " <" << fn->name() << ".entry>";
   }
   return os;
 }

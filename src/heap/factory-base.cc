@@ -189,6 +189,7 @@ template <typename Impl>
 Handle<FixedArray> FactoryBase<Impl>::NewFixedArrayWithFiller(
     DirectHandle<Map> map, uint32_t length, DirectHandle<HeapObject> filler,
     AllocationType allocation) {
+  DCHECK_LT(0, length);
   Tagged<HeapObject> result = AllocateRawFixedArray(length, allocation);
   DisallowGarbageCollection no_gc;
   DCHECK(ReadOnlyHeap::Contains(*map));
@@ -427,7 +428,8 @@ template <typename Impl>
 Handle<SharedFunctionInfo> FactoryBase<Impl>::CloneSharedFunctionInfo(
     DirectHandle<SharedFunctionInfo> other) {
   return indirect_handle(
-      New<SharedFunctionInfo, AllocationType::kOld>(other, isolate()),
+      New<SharedFunctionInfo, AllocationType::kOld>(
+          other, isolate()->GetAndIncNextUniqueSfiId(), isolate()),
       isolate());
 }
 
@@ -628,8 +630,8 @@ FactoryBase<Impl>::NewTemplateObjectDescription(
     DirectHandle<FixedArray> raw_strings,
     DirectHandle<FixedArray> cooked_strings) {
 #ifdef DEBUG
-  const uint32_t raw_strings_len = raw_strings->ulength().value();
-  const uint32_t cooked_strings_len = cooked_strings->ulength().value();
+  const uint32_t raw_strings_len = raw_strings->length().value();
+  const uint32_t cooked_strings_len = cooked_strings->length().value();
   DCHECK_EQ(raw_strings_len, cooked_strings_len);
   DCHECK_LT(0, raw_strings_len);
 #endif
@@ -1058,7 +1060,7 @@ inline Handle<String> FactoryBase<Impl>::SmiToString(Tagged<Smi> number,
   // LINT.IfChange(CheckPreallocatedNumberStrings)
   {
     DCHECK_EQ(kPreallocatedNumberStringTableSize,
-              preallocated_number_string_table()->ulength().value());
+              preallocated_number_string_table()->length().value());
     int index = number.value();
     if (static_cast<uint32_t>(index) < kPreallocatedNumberStringTableSize) {
       return handle(
@@ -1395,11 +1397,9 @@ MaybeDirectHandle<Map> FactoryBase<Impl>::GetInPlaceInternalizedStringMap(
     case SHARED_SEQ_ONE_BYTE_STRING_TYPE:
       map = internalized_one_byte_string_map();
       break;
-    case SHARED_EXTERNAL_TWO_BYTE_STRING_TYPE:
     case EXTERNAL_TWO_BYTE_STRING_TYPE:
       map = external_internalized_two_byte_string_map();
       break;
-    case SHARED_EXTERNAL_ONE_BYTE_STRING_TYPE:
     case EXTERNAL_ONE_BYTE_STRING_TYPE:
       map = external_internalized_one_byte_string_map();
       break;

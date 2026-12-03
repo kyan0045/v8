@@ -121,6 +121,26 @@ Tagged<Code> DeoptimizableCodeIterator::Next() {
   }
 }
 
+// The following invariant is fairly tricky to guarantee, since the size of
+// an optimized frame and its deoptimized counterparts usually differs. We
+// thus need to consider the case in which deoptimized frames are larger than
+// the optimized frame in stack checks in optimized code. We do this by
+// applying an offset to stack checks (see kArchStackPointerGreaterThan in the
+// code generator).
+// Note that we explicitly allow deopts to exceed the limit by a certain
+// number of slack bytes.
+// GE and not GT because the runtime stack check allows SP == stack limit.
+void CheckOutputFrameStackLimit(Address caller_frame_top,
+                                size_t total_output_frame_size,
+                                uintptr_t real_jslimit) {
+  constexpr uintptr_t kDeoptSlack = kStackLimitSlackForDeoptimizationInBytes;
+  const uintptr_t caller_top = static_cast<uintptr_t>(caller_frame_top);
+  const uintptr_t min_sp =
+      real_jslimit > kDeoptSlack ? real_jslimit - kDeoptSlack : 0;
+  CHECK_GE(caller_top, total_output_frame_size);
+  CHECK_GE(caller_top - total_output_frame_size, min_sp);
+}
+
 }  // namespace
 
 // {FrameWriter} offers a stack writer abstraction for writing
@@ -925,6 +945,8 @@ const char* CodeValidityToString(Deoptimizer::CodeValidity code_validity) {
       return "invalidated";
     case Deoptimizer::CodeValidity::kInvalidatedOsr:
       return "invalidated-osr";
+    case Deoptimizer::CodeValidity::kUnaffectedOsr:
+      return "unaffected-osr";
     case Deoptimizer::CodeValidity::kUnknown:
       return "unknown";
   }
@@ -1398,7 +1420,7 @@ FrameDescription* Deoptimizer::DoComputeWasmLiftoffFrame(
   output_frame->SetFrameSlot(frame_type_offset,
                              StackFrame::TypeToMarker(StackFrame::WASM));
   // Fill feedback vector stack slot.
-  // Instead of storing the actual feedback vector, we simply store the declared
+  // Instead of storing the actual feedback vector, we simply store the defined
   // function index of the wasm function. This is done because the feedback
   // vector may not exist yet (in case of multiple instantiations of the same
   // wasm module) and heap allocations during a deoptimization aren't allowed.
@@ -1406,7 +1428,7 @@ FrameDescription* Deoptimizer::DoComputeWasmLiftoffFrame(
   // feedback vector object in the runtime function WasmLiftoffDeoptFinish.
   uint32_t feedback_offset =
       base_offset - WasmLiftoffFrameConstants::kFeedbackVectorOffset;
-  uint32_t fct_feedback_index = wasm::declared_function_index(
+  uint32_t fct_feedback_index = wasm::defined_function_index(
       native_module->module(), frame.wasm_function_index());
   output_frame->SetFrameSlot(feedback_offset,
                              Smi::FromInt(fct_feedback_index).ptr());
@@ -1558,14 +1580,14 @@ void Deoptimizer::DoComputeOutputFramesWasmImpl() {
   }
 
   // Reset tiering budget of the function that triggered the deopt.
-  int declared_func_index =
-      wasm::declared_function_index(native_module->module(), code->index());
+  int defined_func_index =
+      wasm::defined_function_index(native_module->module(), code->index());
   {
     // We're running under a DisallowSandboxAccess scope, which also removes
     // write access into the sandbox.
     AllowSandboxAccess sandbox_access_for_write(
         "Writing in-sandbox tiering budget. Not reading any untrusted data.");
-    wasm_trusted_instance->tiering_budget_array()[declared_func_index].store(
+    wasm_trusted_instance->tiering_budget_array()[defined_func_index].store(
         v8_flags.wasm_tiering_budget, std::memory_order_relaxed);
   }
 
@@ -1577,18 +1599,8 @@ void Deoptimizer::DoComputeOutputFramesWasmImpl() {
     TraceDeoptEnd(timer.Elapsed().InMillisecondsF());
   }
 
-  // The following invariant is fairly tricky to guarantee, since the size of
-  // an optimized frame and its deoptimized counterparts usually differs. We
-  // thus need to consider the case in which deoptimized frames are larger than
-  // the optimized frame in stack checks in optimized code. We do this by
-  // applying an offset to stack checks (see kArchStackPointerGreaterThan in the
-  // code generator).
-  // Note that we explicitly allow deopts to exceed the limit by a certain
-  // number of slack bytes.
-  // GE and not GT because the runtime stack check allows SP == stack limit.
-  CHECK_GE(
-      static_cast<uintptr_t>(caller_frame_top_) - total_output_frame_size,
-      stack_guard->real_jslimit() - kStackLimitSlackForDeoptimizationInBytes);
+  CheckOutputFrameStackLimit(caller_frame_top_, total_output_frame_size,
+                             stack_guard->real_jslimit());
 }
 
 void Deoptimizer::GetWasmStackSlotsCounts(const wasm::FunctionSig* sig,
@@ -1928,12 +1940,15 @@ void Deoptimizer::DoComputeOutputFrames() {
             // TODO(olivf): We should also check if this osr code is actually
             // the active one.
             code_validity_ = CodeValidity::kInvalidatedOsr;
+          } else {
+            code_validity_ = CodeValidity::kUnaffectedOsr;
           }
         }
       }
 
       // Only invalidated code affects tiering decisions.
-      if (code_validity_ != CodeValidity::kUnaffected) {
+      if (code_validity_ == CodeValidity::kInvalidated ||
+          code_validity_ == CodeValidity::kInvalidatedOsr) {
         if (v8_flags.profile_guided_optimization &&
             function_->shared()->cached_tiering_decision() !=
                 CachedTieringDecision::kDelayMaglev) {
@@ -1973,18 +1988,8 @@ void Deoptimizer::DoComputeOutputFrames() {
     TraceDeoptEnd(timer.Elapsed().InMillisecondsF());
   }
 
-  // The following invariant is fairly tricky to guarantee, since the size of
-  // an optimized frame and its deoptimized counterparts usually differs. We
-  // thus need to consider the case in which deoptimized frames are larger than
-  // the optimized frame in stack checks in optimized code. We do this by
-  // applying an offset to stack checks (see kArchStackPointerGreaterThan in the
-  // code generator).
-  // Note that we explicitly allow deopts to exceed the limit by a certain
-  // number of slack bytes.
-  // GE and not GT because the runtime stack check allows SP == stack limit.
-  CHECK_GE(
-      static_cast<uintptr_t>(caller_frame_top_) - total_output_frame_size,
-      stack_guard->real_jslimit() - kStackLimitSlackForDeoptimizationInBytes);
+  CheckOutputFrameStackLimit(caller_frame_top_, total_output_frame_size,
+                             stack_guard->real_jslimit());
 }
 
 // static

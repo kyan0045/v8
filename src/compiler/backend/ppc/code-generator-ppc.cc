@@ -1078,7 +1078,7 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
                                      set_isolate_data_slots,
                                      has_function_descriptor, &return_location);
       }
-      RecordSafepoint(instr->reference_map(), pc_offset);
+      RecordSafepoint(instr, pc_offset);
 
       if (instr->HasCallDescriptorFlag(CallDescriptor::kHasExceptionHandler)) {
         handlers_.push_back({nullptr, pc_offset});
@@ -1243,9 +1243,18 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
       if (mode > RecordWriteMode::kValueIsPointer) {
         __ JumpIfSmi(value, ool->exit());
       }
-      __ CheckPageFlag(object, scratch0,
-                       MemoryChunk::kPointersFromHereAreInterestingMask, ne,
-                       ool->entry());
+      if (mode == RecordWriteMode::kValueIsMap) {
+        // Maps are never allocated in the young generation, so storing a map
+        // never requires the generational barrier. The barrier is thus only
+        // needed while marking. Checking the marking flag instead of the page
+        // flags of the host object avoids jumping to the out-of-line code for
+        // each map store into an old object.
+        __ JumpIfMarking(ool->entry());
+      } else {
+        __ CheckPageFlag(object, scratch0,
+                         MemoryChunk::kPointersFromHereAreInterestingMask, ne,
+                         ool->entry());
+      }
       __ bind(ool->exit());
       break;
     }

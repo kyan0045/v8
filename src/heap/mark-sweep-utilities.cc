@@ -40,7 +40,8 @@ void MarkingVerifierBase::VerifyMarkingOnPage(const NormalPage* page,
                                               Address start, Address end) {
   Address next_object_must_be_here_or_later = start;
 
-  for (auto [object, size] : LiveObjectRange(page)) {
+  for (auto [object, size] :
+       LiveObjectRange<ConcurrencyMode::kSynchronous>(page)) {
     Address current = object.address();
     if (current < start) continue;
     if (current >= end) break;
@@ -120,7 +121,7 @@ void ExternalStringTableCleanerVisitor::VisitRootPointers(
 
 bool IsCppHeapMarkingFinished(
     Heap* heap, MarkingWorklists::Local* local_marking_worklists) {
-  const auto* cpp_heap = CppHeap::From(heap->cpp_heap());
+  const auto* cpp_heap = heap->cpp_heap();
   return cpp_heap->IsMarkingDone() && local_marking_worklists->IsWrapperEmpty();
 }
 
@@ -168,13 +169,6 @@ void VerifyRememberedSetsAfterEvacuation(Heap* heap,
 
     // No support for trusted-to-shared-trusted typed slots.
     DCHECK_NULL((chunk->typed_slot_set<TRUSTED_TO_SHARED_TRUSTED>()));
-  }
-
-  if (v8_flags.sticky_mark_bits) {
-    OldGenerationMemoryChunkIterator::ForAll(heap, [](MutablePage* chunk) {
-      DCHECK(!chunk->ContainsSlots<OLD_TO_NEW>());
-      DCHECK(!chunk->ContainsSlots<OLD_TO_NEW_BACKGROUND>());
-    });
   }
 }
 #endif  // DEBUG

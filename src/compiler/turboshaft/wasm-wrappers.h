@@ -97,6 +97,7 @@ class WasmWrapperTSGraphBuilder : public wasm::WasmGraphBuilderBase<Assembler> {
   }
 
   V<Number> BuildChangeInt32ToNumber(V<Word32> value);
+  V<Number> BuildChangeFloat64ToNumber(V<Float64> value);
 
   V<Object> ToJS(OpIndex ret, CanonicalValueType type, V<Context> context);
   V<Object> BuildToJSFunctionRef(V<WasmFuncRef> ret, V<Context> context);
@@ -192,10 +193,9 @@ class WasmWrapperTSGraphBuilder : public wasm::WasmGraphBuilderBase<Assembler> {
     // Bail out for read-only objects.
     V<Word32> lower32 =
         __ TruncateWordPtrToWord32(__ BitcastTaggedToWordPtr(input));
-    GOTO_IF(
-        __ Uint32LessThan(lower32, __ Word32Constant(static_cast<uint32_t>(
-                                       kContiguousReadOnlyReservationSize))),
-        done, input);
+    GOTO_IF(__ Uint32LessThan(lower32, static_cast<uint32_t>(
+                                           kContiguousReadOnlyReservationSize)),
+            done, input);
     // Bail out for already-shared objects.
     V<WordPtr> flags = __ LoadPageFlags(input);
     V<WordPtr> page_flags = __ WordPtrBitwiseAnd(
@@ -233,8 +233,7 @@ class WasmWrapperTSGraphBuilder : public wasm::WasmGraphBuilderBase<Assembler> {
         TSA_DCHECK(
             this,
             __ Uint32LessThanOrEqual(
-                __ Word32Constant(
-                    static_cast<uint32_t>(kContiguousReadOnlyReservationSize)),
+                static_cast<uint32_t>(kContiguousReadOnlyReservationSize),
                 __ TruncateWordPtrToWord32(__ BitcastTaggedToWordPtr(input))));
       }
 #endif  // CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
@@ -842,12 +841,18 @@ class WasmWrapperTSGraphBuilder : public wasm::WasmGraphBuilderBase<Assembler> {
         isolate, LoadOp::Kind::RawAligned().NotLoadEliminable(),
         MemoryRepresentation::Uint32(), Isolate::promise_hook_flags_offset());
     // LINT.IfChange(PromiseHookFlags)
+#ifdef V8_ENABLE_PROMISE_HOOKS
     constexpr uint32_t kHookMask =
         Isolate::PromiseHookFields::HasIsolatePromiseHook::kMask |
         Isolate::PromiseHookFields::HasAsyncEventDelegate::kMask |
         Isolate::PromiseHookFields::IsDebugActive::kMask;
-    // LINT.ThenChange(../../codegen/code-stub-assembler.cc:PromiseHookFlags)
     V<Word32> needs_hook = __ Word32BitwiseAnd(promise_hook_flags, kHookMask);
+#else
+    // Without V8_ENABLE_PROMISE_HOOKS, only HasAsyncEventDelegate and
+    // IsDebugActive can ever be set in promise_hook_flags_.
+    V<Word32> needs_hook = promise_hook_flags;
+#endif  // V8_ENABLE_PROMISE_HOOKS
+    // LINT.ThenChange(../../codegen/code-stub-assembler.cc:PromiseHookFlags)
 
     ScopedVar<Object> var_throwaway(this, __ UndefinedConstant());
     IF (UNLIKELY(needs_hook)) {
@@ -899,26 +904,6 @@ class WasmWrapperTSGraphBuilder : public wasm::WasmGraphBuilderBase<Assembler> {
             ? StoreOp::Kind::RawAligned()
             : StoreOp::Kind::RawUnaligned();
     __ Store(base, value, store_kind, rep, compiler::kNoWriteBarrier, offset);
-  }
-
-  V<WordPtr> BuildLoadCallTargetFromExportedFunctionData(
-      V<WasmFunctionData> function_data) {
-    // TODO(sroettger): this code should do a signature check, but it's only
-    // used for CAPI.
-    V<WasmInternalFunction> internal =
-        V<WasmInternalFunction>::Cast(__ LoadProtectedPointerField(
-            function_data, LoadOp::Kind::TaggedBase().Immutable(),
-            offsetof(WasmFunctionData, protected_internal_)));
-    V<Word32> code_pointer =
-        __ Load(internal, LoadOp::Kind::TaggedBase().Immutable(),
-                MemoryRepresentation::Uint32(),
-                offsetof(WasmInternalFunction, call_target_));
-    constexpr size_t entry_size_log2 =
-        std::bit_width(sizeof(wasm::WasmCodePointerTableEntry)) - 1;
-    return __ Load(
-        __ ExternalConstant(ExternalReference::wasm_code_pointer_table()),
-        __ ChangeUint32ToUintPtr(code_pointer), LoadOp::Kind::RawAligned(),
-        MemoryRepresentation::UintPtr(), 0, entry_size_log2);
   }
 
   const OpIndex SafeLoad(OpIndex base, int offset, CanonicalValueType type) {

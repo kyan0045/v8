@@ -501,8 +501,7 @@ class IteratingArrayBuiltinReducerAssembler : public JSCallReducerAssembler {
       MapInference* inference, const bool has_stability_dependency,
       ElementsKind kind, SharedFunctionInfoRef shared,
       NativeContextRef native_context, ArrayEverySomeVariant variant);
-  TNode<Object> ReduceArrayPrototypeAt(ZoneVector<MapRef> kinds,
-                                       bool needs_fallback_builtin_call);
+  TNode<Object> ReduceArrayPrototypeAt(ZoneRefSet<Map> const& maps);
   TNode<Object> ReduceArrayPrototypeIndexOfIncludes(
       ElementsKind kind, ArrayIndexOfIncludesVariant variant);
   TNode<Number> ReduceArrayPrototypePush(MapInference* inference);
@@ -1267,7 +1266,8 @@ TNode<String> JSCallReducerAssembler::ReduceStringPrototypeCharAt(
   }
 
   DCHECK_EQ(speculation_mode, SpeculationMode::kAllowSpeculation);
-  TNode<Number> bounded_index = CheckBounds(index, length);
+  TNode<Number> bounded_index =
+      CheckBounds(index, length, CheckBoundsFlag::kSpeculativeBoundsCheck);
   return StringFromSingleCharCode(TNode<Number>::UncheckedCast(
       StringCharCodeAt(receiver_string, bounded_index)));
 }
@@ -1299,7 +1299,8 @@ TNode<Number> JSCallReducerAssembler::ReduceStringPrototypeCharCodeAt(
   }
   DCHECK_EQ(speculation_mode, SpeculationMode::kAllowSpeculation);
 
-  TNode<Number> bounded_index = CheckBounds(index, length);
+  TNode<Number> bounded_index =
+      CheckBounds(index, length, CheckBoundsFlag::kSpeculativeBoundsCheck);
   return TNode<Number>::UncheckedCast(
       (StringCharCodeAt(receiver_string, bounded_index)));
 }
@@ -1424,24 +1425,16 @@ TNode<Object> JSCallReducerAssembler::ReduceJSCallMathMinMaxWithArrayLike(
 }
 
 TNode<Object> IteratingArrayBuiltinReducerAssembler::ReduceArrayPrototypeAt(
-    ZoneVector<MapRef> maps, bool needs_fallback_builtin_call) {
+    ZoneRefSet<Map> const& maps) {
+  DCHECK_NE(0, maps.size());
   TNode<JSArray> receiver = ReceiverInputAs<JSArray>();
   TNode<Object> index = ArgumentOrZeroIfUndefined(0);
   TNode<Number> index_num = CheckSmi(index);
-  TNode<FixedArrayBase> elements = LoadElements(receiver);
-
-  TNode<Map> receiver_map =
-      TNode<Map>::UncheckedCast(LoadField(AccessBuilder::ForMap(), receiver));
 
   auto out = MakeLabel(MachineRepresentation::kTagged);
 
-  for (MapRef map : maps) {
+  auto emit_at = [&](MapRef map) {
     DCHECK(map.supports_fast_array_iteration(broker()));
-    auto correct_map_label = MakeLabel(), wrong_map_label = MakeLabel();
-    TNode<Boolean> is_map_equal = ReferenceEqual(receiver_map, Constant(map));
-    Branch(is_map_equal, &correct_map_label, &wrong_map_label);
-    Bind(&correct_map_label);
-
     TNode<Number> length = LoadJSArrayLength(receiver, map.elements_kind());
 
     // If index is less than 0, then subtract from length.
@@ -1464,6 +1457,7 @@ TNode<Object> IteratingArrayBuiltinReducerAssembler::ReduceArrayPrototypeAt(
     }
 
     // Retrieving element at index.
+    TNode<FixedArrayBase> elements = LoadElements(receiver);
     TNode<Object> element = LoadElement<Object>(
         AccessBuilder::ForFixedArrayElement(map.elements_kind()), elements,
         real_index_num);
@@ -1477,32 +1471,21 @@ TNode<Object> IteratingArrayBuiltinReducerAssembler::ReduceArrayPrototypeAt(
       element = ConvertHoleToUndefined(element, map.elements_kind());
     }
     Goto(&out, element);
+  };
 
-    Bind(&wrong_map_label);
+  if (maps.size() > 1) {
+    TNode<Map> receiver_map = LoadMap(receiver);
+    for (size_t i = 0; i < maps.size() - 1; ++i) {
+      MapRef map = maps[i];
+      auto correct_map_label = MakeLabel(), wrong_map_label = MakeLabel();
+      TNode<Boolean> is_map_equal = ReferenceEqual(receiver_map, Constant(map));
+      Branch(is_map_equal, &correct_map_label, &wrong_map_label);
+      Bind(&correct_map_label);
+      emit_at(map);
+      Bind(&wrong_map_label);
+    }
   }
-
-  if (needs_fallback_builtin_call) {
-    JSCallNode n(node_ptr());
-    CallParameters const& p = n.Parameters();
-
-    // We set SpeculationMode to kDisallowSpeculation to avoid infinite
-    // recursion on the node we're creating (since, after all, it's calling
-    // Array.Prototype.at).
-    const Operator* op = javascript()->Call(
-        JSCallNode::ArityForArgc(1), p.frequency(), p.feedback(),
-        ConvertReceiverMode::kNotNullOrUndefined,
-        SpeculationMode::kDisallowSpeculation, CallFeedbackRelation::kTarget);
-    Node* fallback_builtin = node_ptr()->InputAt(0);
-
-    TNode<Object> res = MayThrow(_ {
-      return AddNode<Object>(graph()->NewNode(
-          op, fallback_builtin, receiver, index, n.feedback_vector(),
-          ContextInput(), n.frame_state(), effect(), control()));
-    });
-    Goto(&out, res);
-  } else {
-    Goto(&out, UndefinedConstant());
-  }
+  emit_at(maps[maps.size() - 1]);
 
   Bind(&out);
   return out.PhiAt<Object>(0);
@@ -3512,7 +3495,8 @@ Reduction JSCallReducer::ReduceFunctionPrototypeCall(Node* node) {
   HeapObjectMatcher m(target);
   if (m.HasResolvedValue() && m.Ref(broker()).IsJSFunction()) {
     JSFunctionRef function = m.Ref(broker()).AsJSFunction();
-    context = jsgraph()->ConstantNoHole(function.context(broker()), broker());
+    context =
+        jsgraph()->HeapConstantNoHole(function.context(broker()).object());
   } else {
     context = effect = graph()->NewNode(
         simplified()->LoadField(AccessBuilder::ForJSFunctionContext()), target,
@@ -3672,18 +3656,28 @@ Reduction JSCallReducer::ReduceObjectPrototypeHasOwnProperty(Node* node) {
   // is no observable side effect between the {JSForInNext} and the
   // {JSCall} to Object.prototype.hasOwnProperty.
   //
-  // Also note that it's safe to look through the {JSToObject}, since the
-  // Object.prototype.hasOwnProperty does an implicit ToObject anyway, and
-  // these operations are not observable.
+  // Looking through {JSToObject(receiver)} is only valid when {receiver} is a
+  // JSReceiver; for primitives, {JSToObject} allocates a distinct wrapper.
   if (name->opcode() == IrOpcode::kJSForInNext) {
     JSForInNextNode n(name);
     if (n.Parameters().mode() != ForInMode::kGeneric) {
       Node* object = n.receiver();
       Node* cache_type = n.cache_type();
-      if (object->opcode() == IrOpcode::kJSToObject) {
-        object = NodeProperties::GetValueInput(object, 0);
+      bool check_receiver = false;
+      if (object->opcode() == IrOpcode::kJSToObject &&
+          NodeProperties::GetValueInput(object, 0) == receiver) {
+        if (!NodeProperties::CanBePrimitive(broker(), receiver, effect)) {
+          object = receiver;
+        } else if (ToObjectModeOf(object->op()) == ToObjectMode::kForInOrWith) {
+          object = receiver;
+          check_receiver = true;
+        }
       }
       if (object == receiver) {
+        if (check_receiver) {
+          receiver = effect = graph()->NewNode(simplified()->CheckReceiver(),
+                                               receiver, effect, control);
+        }
         // No need to repeat the map check if we can prove that there's no
         // observable side effect between {effect} and {name].
         if (!NodeProperties::NoObservableSideEffectBetween(effect, name)) {
@@ -3734,6 +3728,12 @@ Reduction JSCallReducer::ReduceObjectPrototypeHasOwnProperty(Node* node) {
           }
           // Replace builtin call with several internalized string comparisons.
           CallParameters const& p = call_node.Parameters();
+          if (p.speculation_mode() != SpeculationMode::kAllowSpeculation &&
+              !inference.RelyOnMapsViaStability(dependencies())) {
+            // Without valid feedback / allowed speculation we cannot insert map
+            // checks, so give up if stability dependencies aren't enough.
+            return inference.NoChange();
+          }
           inference.RelyOnMapsPreferStability(dependencies(), jsgraph(),
                                               &effect, control, p.feedback());
 #define __ gasm.
@@ -4438,9 +4438,9 @@ Reduction JSCallReducer::ReduceCallWasmFunction(
   // module and function index from the SharedFunctionInfoRef. However, for some
   // reason I may dereference the SharedFunctionInfoRef here but not in
   // JSInliningHeuristic later on.
-  const Operator* op = javascript()->CallWasm(
-      native_module, wasm_function_index, shared, p.feedback(),
-      instance_data->break_on_entry() != 0);
+  const Operator* op =
+      javascript()->CallWasm(native_module, wasm_function_index, shared,
+                             p.feedback(), instance_data->break_on_entry());
 
   size_t actual_arity = n.ArgumentCount();
   DCHECK(JSCallNode::kFeedbackVectorIsLastInput);
@@ -4515,7 +4515,7 @@ Reduction JSCallReducer::ReduceCallApiFunction(Node* node,
     //
     receiver = effect = graph()->NewNode(
         simplified()->ConvertReceiver(p.convert_mode()), receiver,
-        jsgraph()->ConstantNoHole(native_context(), broker()), global_proxy,
+        jsgraph()->HeapConstantNoHole(native_context().object()), global_proxy,
         effect, control);
   } else {
     // Try to infer the {receiver} maps from the graph.
@@ -4608,8 +4608,8 @@ Reduction JSCallReducer::ReduceCallApiFunction(Node* node,
       // first if necessary.
       receiver = effect = graph()->NewNode(
           simplified()->ConvertReceiver(p.convert_mode()), receiver,
-          jsgraph()->ConstantNoHole(native_context(), broker()), global_proxy,
-          effect, control);
+          jsgraph()->HeapConstantNoHole(native_context().object()),
+          global_proxy, effect, control);
 
       Callable callable = Builtins::CallableFor(isolate(), builtin_name);
       auto call_descriptor = Linkage::GetStubCallDescriptor(
@@ -4647,7 +4647,9 @@ Reduction JSCallReducer::ReduceCallApiFunction(Node* node,
   FastApiCallFunction c_function = fast_api_call::GetFastApiCallTarget(
       broker(), function_template_info, argc);
 
-  if (c_function.address) {
+  if (c_function.address &&
+      (!fast_api_call::NeedsEagerFrameState(c_function.signature) ||
+       p.speculation_mode() == SpeculationMode::kAllowSpeculation)) {
     FastApiCallReducerAssembler a(this, node, function_template_info,
                                   c_function, receiver, shared, target, argc,
                                   effect);
@@ -4907,8 +4909,15 @@ JSCallReducer::ReduceCallOrConstructWithArrayLikeOrSpreadOfCreateArguments(
   // we can only optimize this in case the {node} was already inlined into
   // some other function (and same for the {arguments_list}).
   CreateArgumentsType const type = CreateArgumentsTypeOf(arguments_list->op());
-  FrameState frame_state =
-      FrameState{NodeProperties::GetFrameStateInput(arguments_list)};
+  Node* const frame_state_node =
+      NodeProperties::GetFrameStateInput(arguments_list);
+  if (frame_state_node->opcode() == IrOpcode::kDeadValue) {
+    // {arguments_list} may still be on the GraphReducer stack while its
+    // FrameState input has already been replaced with DeadValue by
+    // DeadCodeElimination.
+    return NoChange();
+  }
+  FrameState frame_state{frame_state_node};
 
   int formal_parameter_count;
   {
@@ -6588,36 +6597,25 @@ Reduction JSCallReducer::ReduceArrayPrototypeAt(Node* node) {
 
   MapInference inference(broker(), receiver, effect);
   if (!inference.HaveMaps()) return NoChange();
+  ZoneRefSet<Map> const& maps = inference.GetMaps();
 
-  // Collecting maps, and checking if a fallback builtin call will be required
-  // (it is required if at least one map doesn't support fast array iteration).
-  ZoneVector<MapRef> maps(broker()->zone());
-  bool needs_fallback_builtin_call = false;
-  for (MapRef map : inference.GetMaps()) {
-    if (map.supports_fast_array_iteration(broker())) {
-      maps.push_back(map);
-    } else {
-      needs_fallback_builtin_call = true;
+  for (MapRef map : maps) {
+    if (!map.supports_fast_array_iteration(broker())) {
+      return inference.NoChange();
     }
+  }
+
+  if (!dependencies()->DependOnNoElementsProtector()) {
+    return inference.NoChange();
   }
 
   inference.RelyOnMapsPreferStability(dependencies(), jsgraph(), &effect,
                                       control, p.feedback());
 
-  if (maps.empty()) {
-    // No map in the feedback supports fast iteration. Keeping the builtin call.
-    return NoChange();
-  }
-
-  if (!dependencies()->DependOnNoElementsProtector()) {
-    return NoChange();
-  }
-
   IteratingArrayBuiltinReducerAssembler a(this, node);
   a.InitializeEffectControl(effect, control);
 
-  TNode<Object> subgraph =
-      a.ReduceArrayPrototypeAt(maps, needs_fallback_builtin_call);
+  TNode<Object> subgraph = a.ReduceArrayPrototypeAt(maps);
   return ReplaceWithSubgraph(&a, subgraph);
 }
 
@@ -7328,7 +7326,7 @@ Reduction JSCallReducer::ReduceGeneratorPrototypeNext(Node* node) {
         simplified()->LoadField(AccessBuilder::ForMapNativeContext()),
         receiver_context_map, effect, control);
     Node* target_native_context =
-        jsgraph()->ConstantNoHole(native_context(), broker());
+        jsgraph()->HeapConstantNoHole(native_context().object());
     Node* check_realm =
         graph()->NewNode(simplified()->ReferenceEqual(),
                          receiver_native_context, target_native_context);
@@ -7774,8 +7772,10 @@ Reduction JSCallReducer::ReduceStringPrototypeStringCodePointAt(Node* node) {
 
   // TODO(olivf): Support SpeculationMode::kOutOfBands.
   // Check that the {index} is within range.
-  index = effect = graph()->NewNode(simplified()->CheckBounds(p.feedback()),
-                                    index, receiver_length, effect, control);
+  index = effect = graph()->NewNode(
+      simplified()->CheckBounds(p.feedback(),
+                                CheckBoundsFlag::kSpeculativeBoundsCheck),
+      index, receiver_length, effect, control);
 
   // Return the character from the {receiver} as single character string.
   Node* value = effect = graph()->NewNode(simplified()->StringCodePointAt(),
@@ -8390,7 +8390,7 @@ Reduction JSCallReducer::ReducePromisePrototypeFinally(Node* node) {
   Node* catch_true;
   Node* then_true;
   {
-    Node* context = jsgraph()->ConstantNoHole(native_context(), broker());
+    Node* context = jsgraph()->HeapConstantNoHole(native_context().object());
     Node* constructor = jsgraph()->ConstantNoHole(
         native_context().promise_function(broker()), broker());
 

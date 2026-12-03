@@ -26,7 +26,6 @@
 #include "src/objects/data-handler-inl.h"
 #include "src/objects/debug-objects-inl.h"
 #include "src/objects/elements.h"
-#include "src/objects/embedder-data-array-inl.h"
 #include "src/objects/embedder-data-slot-inl.h"
 #include "src/objects/feedback-cell-inl.h"
 #include "src/objects/field-type.h"
@@ -88,7 +87,6 @@
 #include "src/objects/js-weak-refs-inl.h"
 #include "src/objects/literal-objects-inl.h"
 #include "src/objects/maybe-object.h"
-#include "src/objects/megadom-handler-inl.h"
 #include "src/objects/microtask-inl.h"
 #include "src/objects/module-inl.h"
 #include "src/objects/oddball-inl.h"
@@ -771,7 +769,6 @@ void Map::MapVerify(Isolate* isolate) {
           // descriptor array.
           if (descriptors != ReadOnlyRoots(isolate).empty_descriptor_array()) {
             CHECK_IMPLIES(owns_descriptors(), !parent->owns_descriptors());
-            CHECK_IMPLIES(parent->owns_descriptors(), !owns_descriptors());
           }
         }
       } else {
@@ -928,17 +925,6 @@ void Map::DictionaryMapVerify(Isolate* isolate) {
            instance_descriptors());
   CHECK_EQ(0, UnusedPropertyFields());
   CHECK_EQ(Map::GetVisitorId(this), visitor_id());
-}
-
-void EmbedderDataArray::EmbedderDataArrayVerify(Isolate* isolate) {
-  CHECK(Is<EmbedderDataArray>(this));
-  CHECK(length_.load().IsSmi());
-  EmbedderDataSlot start(this, 0);
-  EmbedderDataSlot end(this, length());
-  for (EmbedderDataSlot slot = start; slot < end; ++slot) {
-    Tagged<Object> e = slot.load_tagged();
-    Object::VerifyPointer(isolate, e);
-  }
 }
 
 void FixedArrayBase::FixedArrayBaseVerify(Isolate* isolate) {
@@ -1243,7 +1229,18 @@ void Context::ContextVerify(Isolate* isolate) {
 }
 
 void NativeContext::NativeContextVerify(Isolate* isolate) {
-  ContextVerify(isolate);
+  if (has_extension()) VerifyExtensionSlot(extension());
+  CHECK(Is<NativeContext>(this));
+  CHECK(length_.load().IsSmi());
+  for (int i = 0; i < FIRST_EMBEDDER_DATA_INDEX; i++) {
+    Object::VerifyPointer(isolate, elements()[i].load());
+  }
+  for (int i = 0; i < V8_EMBEDDER_DATA_ARRAY_SIZE; i++) {
+    Object::VerifyPointer(isolate, EmbedderDataSlot(this, i).load_tagged());
+  }
+  for (int i = LAST_EMBEDDER_DATA_INDEX + 1; i < length(); i++) {
+    Object::VerifyPointer(isolate, elements()[i].load());
+  }
   CHECK(retained_maps() == Smi::zero() || IsWeakArrayList(retained_maps()));
   CHECK_EQ(length(), NativeContext::NATIVE_CONTEXT_SLOTS);
   CHECK_EQ(kVariableSizeSentinel, map()->instance_size());
@@ -1585,6 +1582,10 @@ void ConsString::ConsStringVerify(Isolate* isolate) {
   CHECK(Is<ConsString>(this));
   CHECK_GE(length(), ConsString::kMinLength);
   CHECK(length() == first()->length() + second()->length());
+  if (IsOneByteRepresentation()) {
+    CHECK(first()->IsOneByteRepresentation());
+    CHECK(second()->IsOneByteRepresentation());
+  }
   if (IsFlat()) {
     // A flat cons can only be created by String::SlowFlatten.
     // Afterwards, the first part may be externalized or internalized.
@@ -1955,12 +1956,6 @@ void TrustedForeign::TrustedForeignVerify(Isolate* isolate) {
 void Cell::CellVerify(Isolate* isolate) {
   CHECK(Is<Cell>(this));
   Object::VerifyMaybeObjectPointer(isolate, maybe_value());
-}
-
-void MegaDomHandler::MegaDomHandlerVerify(Isolate* isolate) {
-  CHECK(Is<MegaDomHandler>(this));
-  Object::VerifyMaybeObjectPointer(isolate, accessor());
-  Object::VerifyMaybeObjectPointer(isolate, context());
 }
 
 void PropertyCell::PropertyCellVerify(Isolate* isolate) {
@@ -3421,12 +3416,29 @@ void WasmExceptionTag::WasmExceptionTagVerify(Isolate* isolate) {
 
 void WasmFuncRef::WasmFuncRefVerify(Isolate* isolate) {
   CHECK(Is<WasmFuncRef>(this));
+  CHECK(IsWasmTypeInfo(map()->constructor_or_back_pointer()));
+  // If Wasm instantiation fails, trusted objects are unpublished.
+  // Orphaned WasmFuncRef objects might still point to them though.
+  if (trusted_internal_.is_unpublished(isolate)) return;
+  Tagged<WasmInternalFunction> internal_func = internal(isolate);
+  Object::VerifyPointer(isolate, internal_func);
+  CHECK_EQ(map()->wasm_type_info()->type_index(),
+           internal_func->sig()->index());
 }
 
 void WasmNull::WasmNullVerify(Isolate* isolate) { CHECK(Is<WasmNull>(this)); }
 
 void WasmImportData::WasmImportDataVerify(Isolate* isolate) {
+  TrustedObjectVerify(isolate);
   CHECK(Is<WasmImportData>(this));
+  Tagged<UnionOf<WasmTrustedInstanceData, TrustedForeign>>
+      instance_data_or_wrapper =
+          protected_importing_instance_data_or_wrapper_handle_.load();
+  if (!instance_data_or_wrapper.is_null()) {
+    Object::VerifyPointer(isolate, instance_data_or_wrapper);
+    CHECK(IsWasmTrustedInstanceData(instance_data_or_wrapper) ||
+          IsTrustedForeign(instance_data_or_wrapper));
+  }
   Object::VerifyPointer(isolate, native_context_.load());
   CHECK(IsNativeContext(native_context_.load()));
   Object::VerifyPointer(isolate, callable_.load());
@@ -3491,6 +3503,7 @@ void WasmCapiFunctionData::WasmCapiFunctionDataVerify(Isolate* isolate) {
   WasmFunctionDataVerify(isolate);
   Object::VerifyPointer(isolate, embedder_data_.load());
   CHECK(Is<CppGCManagedBase>(embedder_data_.load()));
+  CHECK_NE(callback(), kNullAddress);
 }
 
 void WasmSuspenderObject::WasmSuspenderObjectVerify(Isolate* isolate) {

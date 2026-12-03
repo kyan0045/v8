@@ -46,7 +46,8 @@ C++ `V8_OBJECT` classes are the single source of truth for object layouts and `I
   * `V8_IT_OWN_TYPE`: Marks a concrete base class that also has concrete subclasses (e.g., `Map`, `JSArray`, `FixedArray`, `HashTable`) so it receives its own `_TYPE` value in addition to range bounds.
   * `V8_IT_REUSE_PARENT`: Shares the parent class's `InstanceType` value.
   * `V8_IT_FIXED_VALUE(N)`, `V8_IT_FLAG_BITS(N)`, `V8_IT_ORDER(POS)`: Controls exact numeric assignment for fast range/bitmask checks.
-* **Torque Export Annotations (`V8_TQ_*`)**: Annotations such as `V8_TQ_TAIL_LENGTH(...)`, `V8_TQ_NO_TAIL`, `V8_TQ_CONST`, `V8_TQ_RELAXED`, `V8_TQ_ACQ_REL`, and `V8_TQ_CUSTOM_WEAK` export C++ field layouts into `layouts.json` so the Torque compiler (`src/torque/`) and CodeStubAssembler can generate type-safe field accessors without duplicating `.tq` layout declarations.
+* **Torque Export Annotations (`V8_TQ_*`)**: Annotations such as `V8_TQ_TAIL_LENGTH(...)`, `V8_TQ_NO_TAIL`, `V8_TQ_NAME(...)`, `V8_TQ_CONST`, `V8_TQ_RELAXED`, `V8_TQ_ACQ_REL`, and `V8_TQ_CUSTOM_WEAK` export C++ field layouts into `layouts.json` so the Torque compiler (`src/torque/`) and CodeStubAssembler can generate type-safe field accessors without duplicating `.tq` layout declarations.
+* **Sandbox Field Offsets (`tools/metagen/sandbox_offsets.py`)**: When `--emit-sandbox-field-offsets` is passed (enabled under `v8_enable_memory_corruption_api`), `metagen` also emits `sandbox-field-offsets.cc`, providing sorted `constexpr` instance-type and field-offset tables for `SandboxTesting` / `Sandbox.getFieldOffset` across all in-sandbox `HeapObject` subclasses (honoring `V8_TQ_NAME` overrides when present, otherwise stripping the trailing `_` from C++ member names).
 
 ---
 
@@ -70,12 +71,13 @@ Map Layout (src/objects/map.h)
 | [4B padding on 64-bit uncompressed builds]                       |
 | prototype_                 (TaggedMember<JSPrototype>)           |
 | constructor_or_back_pointer_or_native_context_ (TaggedMember)    |
-| instance_descriptors_      (TaggedMember<DescriptorArray>)       |
-| dependent_code_            (TaggedMember<DependentCode>)         |
+| instance_descriptors_      (DescriptorArray | WasmStruct)*       |
+| dependent_code_            (DependentCode | Map)*                |
 | prototype_validity_cell_   (TaggedMember<Smi|Cell>)              |
 | transitions_or_prototype_info_ (TaggedMember<MaybeWeak<...>>)    |
 +------------------------------------------------------------------+
 ```
+*\* On Wasm builds (`V8_ENABLE_WEBASSEMBLY`), `WasmStruct` maps with custom descriptors reuse `instance_descriptors_` to store their `custom_descriptor` (`WasmStruct`) and `dependent_code_` to store their `immediate_supertype_map` (`Map`). Code loading `instance_descriptors_` (C++ `Map::instance_descriptors()` or CSA `LoadMapDescriptors`) must therefore verify the map is not a `WasmStruct` map first (e.g., via map identity, `IsJSObjectMap`, or `!IsSpecialReceiverMap`).*
 
 ### Key `Map` Fields
 1. **`instance_size_in_words_` (`uint8_t`)**:

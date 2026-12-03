@@ -134,12 +134,7 @@ Simulator* Simulator::current(Isolate* isolate) {
 
   Simulator* sim = isolate_data->simulator();
   if (sim == nullptr) {
-    if (v8_flags.trace_sim || v8_flags.debug_sim) {
-      sim = new Simulator(new Decoder<DispatchingDecoderVisitor>(), isolate);
-    } else {
-      sim = new Decoder<Simulator>();
-      sim->isolate_ = isolate;
-    }
+    sim = new Simulator(isolate);
     isolate_data->set_simulator(sim);
   }
   return sim;
@@ -381,35 +376,18 @@ void Simulator::SetRedirectInstruction(Instruction* instruction) {
       HLT | Assembler::ImmException(kImmExceptionIsRedirectedCall));
 }
 
-Simulator::Simulator(Decoder<DispatchingDecoderVisitor>* decoder,
-                     Isolate* isolate, FILE* stream)
-    : decoder_(decoder),
-      guard_pages_(ENABLE_CONTROL_FLOW_INTEGRITY_BOOL),
+Simulator::Simulator(Isolate* isolate, FILE* stream)
+    : guard_pages_(ENABLE_CONTROL_FLOW_INTEGRITY_BOOL),
       last_debugger_input_(nullptr),
       log_parameters_(NO_PARAM),
       icount_for_stop_sim_at_(0),
       isolate_(isolate),
       builtins_(isolate_) {
-  // Setup the decoder.
-  decoder_->AppendVisitor(this);
-
   Init(stream);
 
   if (v8_flags.trace_sim) {
-    decoder_->InsertVisitorBefore(print_disasm_, this);
     log_parameters_ = LOG_ALL;
   }
-}
-
-Simulator::Simulator()
-    : decoder_(nullptr),
-      guard_pages_(ENABLE_CONTROL_FLOW_INTEGRITY_BOOL),
-      last_debugger_input_(nullptr),
-      log_parameters_(NO_PARAM),
-      isolate_(nullptr),
-      builtins_(isolate_) {
-  Init(stdout);
-  CHECK(!v8_flags.trace_sim);
 }
 
 void Simulator::Init(FILE* stream) {
@@ -424,11 +402,6 @@ void Simulator::Init(FILE* stream) {
 
   stream_ = stream;
   print_disasm_ = new PrintDisassembler(stream_);
-
-  // The debugger needs to disassemble code without the simulator executing an
-  // instruction, so we create a dedicated decoder.
-  disassembler_decoder_ = new Decoder<DispatchingDecoderVisitor>();
-  disassembler_decoder_->AppendVisitor(print_disasm_);
 
   global_monitor_ = GlobalMonitor::Get();
   global_monitor_->PrependProcessor(&global_monitor_processor_);
@@ -464,9 +437,42 @@ void Simulator::ResetState() {
 Simulator::~Simulator() {
   global_monitor_->RemoveProcessor(&global_monitor_processor_);
   delete[] reinterpret_cast<uint8_t*>(stack_);
-  delete disassembler_decoder_;
   delete print_disasm_;
-  delete decoder_;
+}
+
+V8_INLINE void Simulator::ExecuteInstruction() {
+  DCHECK(IsAligned(reinterpret_cast<uintptr_t>(pc_), kInstrSize));
+#ifdef V8_USE_ADDRESS_SANITIZER
+  if (V8_ENABLE_SANDBOX_BOOL) {
+    uintptr_t current_pc = reinterpret_cast<uintptr_t>(pc_);
+    // Check if PC falls into non-canonical address range or kernel range.
+    if (current_pc >= 0x1'0000'0000'0000ULL) [[unlikely]] {
+      // Trigger SEGFAULT by accessing memory exactly at PC address.
+      // This is necessary because regular access to current instruction
+      // below would trigger SEGFAULT at corresponding ASan's shadow memory
+      // address which might produce false positive "sandbox violation"
+      // report if the shadow memory address falls into canonical address
+      // range.
+      NoSanitizeProbeMemory(current_pc);
+    }
+  }
+#endif  // V8_USE_ADDRESS_SANITIZER
+  // Only an indirect branch leaves BTYPE set.
+  if (V8_UNLIKELY(btype() != DefaultBType)) {
+    CheckBType();
+    ResetBType();
+  }
+  if (V8_UNLIKELY(break_on_next_)) CheckBreakNext();
+  if (V8_UNLIKELY(log_parameters_ & LOG_DISASM)) {
+    Decoder<PrintDisassembler>::Decode(print_disasm_, pc_);
+  }
+  // Simulator is not a DecoderVisitor, so the decoder calls its visitor
+  // functions directly.
+  V8_INLINE_STATEMENT Decoder<Simulator>::Decode(this, pc_);
+  last_instr_ = pc_;
+  increment_pc();
+  LogAllWrittenRegisters();
+  if (V8_UNLIKELY(!breakpoints_.empty())) CheckBreakpoints();
 }
 
 void Simulator::Run() {
@@ -1624,8 +1630,9 @@ void Simulator::CheckBreakpoints() {
 }
 
 void Simulator::CheckBreakNext() {
+  DCHECK(break_on_next_);
   // If the current instruction is a BL, insert a breakpoint just after it.
-  if (break_on_next_ && pc_->IsBranchAndLinkToRegister()) {
+  if (pc_->IsBranchAndLinkToRegister()) {
     SetBreakpoint(pc_->following());
     break_on_next_ = false;
   }
@@ -1634,7 +1641,7 @@ void Simulator::CheckBreakNext() {
 void Simulator::PrintInstructionsAt(Instruction* start, uint64_t count) {
   Instruction* end = start->InstructionAtOffset(count * kInstrSize);
   for (Instruction* pc = start; pc < end; pc = pc->following()) {
-    disassembler_decoder_->Decode(pc);
+    Decoder<PrintDisassembler>::Decode(print_disasm_, pc);
   }
 }
 
@@ -1972,7 +1979,9 @@ void Simulator::VisitUnallocated(Instruction* instr) {
 void Simulator::VisitPCRelAddressing(Instruction* instr) {
   switch (instr->Mask(PCRelAddressingMask)) {
     case ADR:
-      set_reg(instr->Rd(), instr->ImmPCOffsetTarget());
+      // Unlike a branch, adr may target any byte.
+      set_reg(instr->Rd(), instr->InstructionAtOffset(instr->ImmPCOffset(),
+                                                      Instruction::NO_CHECK));
       break;
     case ADRP:  // Not implemented in the assembler.
       UNIMPLEMENTED();
@@ -2300,6 +2309,8 @@ void Simulator::LoadStoreHelper(Instruction* instr, int64_t offset,
   DCHECK_IMPLIES(acquire_release, addrmode == Offset);
   unsigned srcdst = instr->Rt();
   unsigned addr_reg = instr->Rn();
+  const bool is_load = instr->IsLoad();
+  const bool is_store = instr->IsStore();
   uintptr_t address = LoadStoreAddress(addr_reg, offset, addrmode);
   uintptr_t stack = 0;
 
@@ -2309,7 +2320,7 @@ void Simulator::LoadStoreHelper(Instruction* instr, int64_t offset,
 
   {
     GlobalMonitor::SimulatorMutex lock_guard(global_monitor_);
-    if (instr->IsLoad()) {
+    if (is_load) {
       local_monitor_.NotifyLoad();
     } else {
       local_monitor_.NotifyStore();
@@ -2324,7 +2335,7 @@ void Simulator::LoadStoreHelper(Instruction* instr, int64_t offset,
   // the "simulated" CPU in the middle of load/store with writeback. The code
   // below ensures that push operations are safe even when interrupted: the
   // stack pointer will be decremented before adding an element to the stack.
-  if (instr->IsStore()) {
+  if (is_store) {
     LoadStoreWriteBack(addr_reg, offset, addrmode);
 
     // For store the address post writeback is used to check access below the
@@ -2423,7 +2434,7 @@ void Simulator::LoadStoreHelper(Instruction* instr, int64_t offset,
 
   // Print a detailed trace (including the memory address) instead of the basic
   // register:value trace generated by set_*reg().
-  if (instr->IsLoad()) {
+  if (is_load) {
     if ((op == LDR_s) || (op == LDR_d)) {
       LogVRead(address, srcdst, GetPrintRegisterFormatForSizeFP(access_size));
     } else if ((op == LDR_b) || (op == LDR_h) || (op == LDR_q)) {
@@ -2445,7 +2456,7 @@ void Simulator::LoadStoreHelper(Instruction* instr, int64_t offset,
   // operation even when interrupted in the middle of it. The stack pointer
   // is only updated after the load so pop(fp) will never break the invariant
   // sp <= fp expected while walking the stack in the sampler.
-  if (instr->IsLoad()) {
+  if (is_load) {
     // For loads the address pre writeback is used to check access below the
     // stack.
     stack = sp();
@@ -2474,6 +2485,8 @@ void Simulator::LoadStorePairHelper(Instruction* instr, AddrMode addrmode) {
   unsigned rt = instr->Rt();
   unsigned rt2 = instr->Rt2();
   unsigned addr_reg = instr->Rn();
+  const bool is_load = instr->IsLoad();
+  const bool is_store = instr->IsStore();
   size_t access_size = 1ULL << instr->SizeLSPair();
   int64_t offset = instr->ImmLSPair() * access_size;
   uintptr_t address = LoadStoreAddress(addr_reg, offset, addrmode);
@@ -2486,7 +2499,7 @@ void Simulator::LoadStorePairHelper(Instruction* instr, AddrMode addrmode) {
 
   {
     GlobalMonitor::SimulatorMutex lock_guard(global_monitor_);
-    if (instr->IsLoad()) {
+    if (is_load) {
       local_monitor_.NotifyLoad();
     } else {
       local_monitor_.NotifyStore();
@@ -2501,7 +2514,7 @@ void Simulator::LoadStorePairHelper(Instruction* instr, AddrMode addrmode) {
   // the "simulated" CPU in the middle of load/store with writeback. The code
   // below ensures that push operations are safe even when interrupted: the
   // stack pointer will be decremented before adding an element to the stack.
-  if (instr->IsStore()) {
+  if (is_store) {
     LoadStoreWriteBack(addr_reg, offset, addrmode);
 
     // For store the address post writeback is used to check access below the
@@ -2590,7 +2603,7 @@ void Simulator::LoadStorePairHelper(Instruction* instr, AddrMode addrmode) {
 
   // Print a detailed trace (including the memory address) instead of the basic
   // register:value trace generated by set_*reg().
-  if (instr->IsLoad()) {
+  if (is_load) {
     if ((op == LDP_s) || (op == LDP_d)) {
       LogVRead(address, rt, GetPrintRegisterFormatForSizeFP(access_size));
       LogVRead(address2, rt2, GetPrintRegisterFormatForSizeFP(access_size));
@@ -2618,7 +2631,7 @@ void Simulator::LoadStorePairHelper(Instruction* instr, AddrMode addrmode) {
   // operation even when interrupted in the middle of it. The stack pointer
   // is only updated after the load so pop(fp) will never break the invariant
   // sp <= fp expected while walking the stack in the sampler.
-  if (instr->IsLoad()) {
+  if (is_load) {
     // For loads the address pre writeback is used to check access below the
     // stack.
     stack = sp();
@@ -3158,20 +3171,17 @@ void Simulator::VisitAtomicMemory(Instruction* instr) {
   }
 }
 
-void Simulator::CheckMemoryAccess(uintptr_t address, uintptr_t stack) {
-  address = SimMemory::AddressUntag(address);
-  stack = SimMemory::AddressUntag(stack);
-  if ((address >= stack_limit_) && (address < stack)) {
-    fprintf(stream_, "ACCESS BELOW STACK POINTER:\n");
-    fprintf(stream_, "  sp is here:          0x%016" PRIx64 "\n",
-            static_cast<uint64_t>(stack));
-    fprintf(stream_, "  access was here:     0x%016" PRIx64 "\n",
-            static_cast<uint64_t>(address));
-    fprintf(stream_, "  stack limit is here: 0x%016" PRIx64 "\n",
-            static_cast<uint64_t>(stack_limit_));
-    fprintf(stream_, "\n");
-    FATAL("ACCESS BELOW STACK POINTER");
-  }
+void Simulator::ReportAccessBelowStackPointer(uintptr_t address,
+                                              uintptr_t stack) {
+  fprintf(stream_, "ACCESS BELOW STACK POINTER:\n");
+  fprintf(stream_, "  sp is here:          0x%016" PRIx64 "\n",
+          static_cast<uint64_t>(stack));
+  fprintf(stream_, "  access was here:     0x%016" PRIx64 "\n",
+          static_cast<uint64_t>(address));
+  fprintf(stream_, "  stack limit is here: 0x%016" PRIx64 "\n",
+          static_cast<uint64_t>(stack_limit_));
+  fprintf(stream_, "\n");
+  FATAL("ACCESS BELOW STACK POINTER");
 }
 
 void Simulator::VisitMoveWideImmediate(Instruction* instr) {
@@ -4029,12 +4039,14 @@ void Simulator::VisitSystem(Instruction* instr) {
   if (instr->Mask(SystemPAuthFMask) == SystemPAuthFixed) {
     // The BType check for PACIBSP happens in CheckBType().
     switch (instr->Mask(SystemPAuthMask)) {
-#define DEFINE_PAUTH_FUNCS(SUFFIX, DST, MOD, KEY)                     \
-  case PACI##SUFFIX:                                                  \
-    set_xreg(DST, AddPAC(xreg(DST), MOD, KEY, kInstructionPointer));  \
-    break;                                                            \
-  case AUTI##SUFFIX:                                                  \
-    set_xreg(DST, AuthPAC(xreg(DST), MOD, KEY, kInstructionPointer)); \
+#define DEFINE_PAUTH_FUNCS(SUFFIX, DST, MOD, KEY)                             \
+  case PACI##SUFFIX:                                                          \
+    set_xreg(DST,                                                             \
+             AddPAC(xreg(DST), MOD, KEY, kInstructionPointer, &pac_cache_));  \
+    break;                                                                    \
+  case AUTI##SUFFIX:                                                          \
+    set_xreg(DST,                                                             \
+             AuthPAC(xreg(DST), MOD, KEY, kInstructionPointer, &pac_cache_)); \
     break;
 
       PAUTH_SYSTEM_MODES(DEFINE_PAUTH_FUNCS)

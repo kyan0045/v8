@@ -35,7 +35,6 @@
 #include "src/objects/literal-objects-inl.h"
 #include "src/objects/lookup-cache.h"
 #include "src/objects/map.h"
-#include "src/objects/megadom-handler.h"
 #include "src/objects/microtask.h"
 #include "src/objects/object-conversions-inl.h"
 #include "src/objects/objects-inl.h"
@@ -648,8 +647,6 @@ bool Heap::CreateEarlyReadOnlyMapsAndObjects() {
     ALLOCATE_MAP(TRUSTED_FOREIGN_TYPE, sizeof(TrustedForeign), trusted_foreign)
     ALLOCATE_MAP(HASH_SEED_WRAPPER_TYPE, sizeof(HashSeedWrapper),
                  hash_seed_wrapper)
-    ALLOCATE_MAP(MEGA_DOM_HANDLER_TYPE, sizeof(MegaDomHandler),
-                 mega_dom_handler)
 
     ALLOCATE_VARSIZE_MAP(FIXED_DOUBLE_ARRAY_TYPE, fixed_double_array)
     roots.fixed_double_array_map()->set_elements_kind(HOLEY_DOUBLE_ELEMENTS);
@@ -780,7 +777,6 @@ bool Heap::CreateLateReadOnlyNonJSReceiverMaps() {
                          name_to_index_hash_table)
     ALLOCATE_VARSIZE_MAP(DOUBLE_STRING_CACHE_TYPE, double_string_cache)
 
-    ALLOCATE_VARSIZE_MAP(EMBEDDER_DATA_ARRAY_TYPE, embedder_data_array)
     ALLOCATE_VARSIZE_MAP(EPHEMERON_HASH_TABLE_TYPE, ephemeron_hash_table)
 
     ALLOCATE_VARSIZE_MAP(SCRIPT_CONTEXT_TABLE_TYPE, script_context_table)
@@ -813,7 +809,6 @@ bool Heap::CreateLateReadOnlyNonJSReceiverMaps() {
             WasmExportedFunctionData::kSize, wasm_exported_function_data)
     IF_WASM(ALLOCATE_MAP, WASM_INTERNAL_FUNCTION_TYPE,
             WasmInternalFunction::kSize, wasm_internal_function)
-    IF_WASM(ALLOCATE_MAP, WASM_FUNC_REF_TYPE, WasmFuncRef::kSize, wasm_func_ref)
     IF_WASM(ALLOCATE_MAP, WASM_RESUME_DATA_TYPE, WasmResumeData::kSize,
             wasm_resume_data)
     IF_WASM(ALLOCATE_MAP, WASM_SUSPENDER_OBJECT_TYPE,
@@ -909,6 +904,7 @@ void Heap::StaticRootsEnsureAllocatedSize(DirectHandle<HeapObject> obj,
             filler_size, AllocationType::kReadOnly, AllocationOrigin::kRuntime,
             AllocationAlignment::kTaggedAligned);
     CreateFillerObjectAt(filler.address(), filler_size,
+                         Executability::NOT_EXECUTABLE,
                          ClearFreedMemoryMode{true});
 
     CHECK_EQ(filler.address(), obj->address() + obj_size);
@@ -1476,7 +1472,6 @@ void Heap::CreateInitialMutableObjects() {
   set_is_concat_spreadable_protector(*factory->NewProtector());
   set_map_iterator_protector(*factory->NewProtector());
   set_no_elements_protector(*factory->NewProtector());
-  set_mega_dom_protector(*factory->NewProtector());
   set_no_profiling_protector(*factory->NewProtector());
   set_no_undetectable_objects_protector(*factory->NewProtector());
   set_promise_hook_protector(*factory->NewProtector());
@@ -1488,7 +1483,6 @@ void Heap::CreateInitialMutableObjects() {
   set_string_iterator_protector(*factory->NewProtector());
   set_string_length_protector(*factory->NewProtector());
   set_string_wrapper_to_primitive_protector(*factory->NewProtector());
-  set_number_string_not_regexp_like_protector(*factory->NewProtector());
   set_typed_array_species_protector(*factory->NewProtector());
 
   set_serialized_objects(roots.empty_fixed_array());

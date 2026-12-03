@@ -35,7 +35,8 @@ static constexpr int kFastCCallAlignmentPaddingCount = 1;
   V(CageBase, kSystemPointerSize, cage_base)                                   \
   V(StackGuard, StackGuard::kSizeInBytes, stack_guard)                         \
   V(IsMarkingFlag, kUInt8Size, is_marking_flag)                                \
-  V(IsMarkingFlagPadding, kUInt8Size, is_marking_flag_padding)                 \
+  V(HasDebugResumeGeneratorCheck, kUInt8Size,                                  \
+    has_debug_resume_generator_check)                                          \
   V(IsSharedSpaceIsolateFlag, kUInt8Size, is_shared_space_isolate_flag)        \
   V(UsesSharedHeapFlag, kUInt8Size, uses_shared_heap_flag)                     \
   V(ExecutionMode, kUInt8Size, execution_mode)                                 \
@@ -88,6 +89,7 @@ static constexpr int kFastCCallAlignmentPaddingCount = 1;
     builtin_entry_table)                                                       \
   V(BuiltinTable, Builtins::kBuiltinCount* kSystemPointerSize, builtin_table)  \
   IF_WASM(V, ActiveStack, kSystemPointerSize, active_stack)                    \
+  IF_WASM(V, WasmFXArgBuffer, kSystemPointerSize, wasmfx_arg_buffer)           \
   IF_WASM(V, ActiveSuspender, kSystemPointerSize, active_suspender)            \
   V(DateCacheStamp, kInt32Size, date_cache_stamp)                              \
   V(IsDateCacheUsed, kUInt8Size, is_date_cache_used)                           \
@@ -101,12 +103,13 @@ static constexpr int kFastCCallAlignmentPaddingCount = 1;
   ISOLATE_DATA_FIELDS_TIERING(V)
 
 #ifdef V8_COMPRESS_POINTERS
-#define ISOLATE_DATA_FIELDS_POINTER_COMPRESSION(V)      \
-  V(ExternalPointerTable, sizeof(ExternalPointerTable), \
-    external_pointer_table)                             \
-  V(SharedExternalPointerTable, kSystemPointerSize,     \
-    shared_external_pointer_table)                      \
-  V(CppHeapPointerTable, sizeof(CppHeapPointerTable), cpp_heap_pointer_table)
+#define ISOLATE_DATA_FIELDS_POINTER_COMPRESSION(V)                            \
+  V(ExternalPointerTable, sizeof(ExternalPointerTable),                       \
+    external_pointer_table)                                                   \
+  V(CppHeapCageBase, kSystemPointerSize, cpp_heap_cage_base)                  \
+  V(CppHeapPointerTable, sizeof(CppHeapPointerTable), cpp_heap_pointer_table) \
+  V(SharedExternalPointerTable, kSystemPointerSize,                           \
+    shared_external_pointer_table)
 #else
 #define ISOLATE_DATA_FIELDS_POINTER_COMPRESSION(V)
 #endif  // V8_COMPRESS_POINTERS

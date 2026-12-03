@@ -14,6 +14,7 @@
 #include <iomanip>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -41,7 +42,9 @@
 #include "include/v8-profiler.h"
 #include "include/v8-wasm.h"
 #include "src/api/api-inl.h"
+#include "src/base/atomicops.h"
 #include "src/base/cpu/cpu.h"
+#include "src/base/free_deleter.h"
 #include "src/base/hashing.h"
 #include "src/base/logging.h"
 #include "src/base/macros.h"
@@ -65,6 +68,7 @@
 #include "src/diagnostics/basic-block-profiler.h"
 #include "src/execution/execution.h"
 #include "src/execution/microtask-queue.h"
+#include "src/execution/protectors.h"
 #include "src/execution/v8threads.h"
 #include "src/execution/vm-state-inl.h"
 #include "src/flags/flags.h"
@@ -82,6 +86,7 @@
 #include "src/parsing/parsing.h"
 #include "src/parsing/scanner-character-streams.h"
 #include "src/profiler/profile-generator.h"
+#include "src/runtime/runtime.h"
 #include "src/sandbox/trap-fuzzer.h"
 #include "src/snapshot/code-serializer.h"
 #include "src/snapshot/snapshot.h"
@@ -114,6 +119,10 @@
 #include <signal.h>
 #endif  // V8_OS_POSIX
 
+#ifdef V8_ENABLE_EXPERIMENTAL_MOCK_DOM
+#include "experimental/d8/mock-dom/mock-dom.h"  // nogncheck
+#endif  // V8_ENABLE_EXPERIMENTAL_MOCK_DOM
+
 // gn check complains when not using the v8_fuzzilli or v8_redline arg since the
 // public dep. is added conditionally
 #if defined(V8_REDLINE)
@@ -139,7 +148,10 @@
 #endif  // defined(V8_OS_WIN)
 
 #if V8_ENABLE_WEBASSEMBLY
+#include <set>
+
 #include "src/trap-handler/trap-handler.h"
+#include "src/utils/sha-256.h"
 #include "src/wasm/wasm-code-manager.h"
 #include "src/wasm/wasm-engine.h"
 #include "src/wasm/wasm-js.h"
@@ -645,11 +657,6 @@ base::LazyMutex Shell::cached_code_mutex_;
 Shell::CodeCacheMap Shell::cached_code_map_;
 std::atomic<int> Shell::unhandled_promise_rejections_{0};
 bool Shell::fuzzilli_reprl_failed_ = false;
-
-#if V8_ENABLE_WEBASSEMBLY
-base::LazyMutex Shell::wasm_serialized_bytes_mutex_;
-std::unordered_set<size_t> Shell::wasm_serialized_bytes_hashes_;
-#endif  // V8_ENABLE_WEBASSEMBLY
 
 Global<Context> Shell::evaluation_context_;
 ArrayBuffer::Allocator* Shell::array_buffer_allocator;
@@ -1525,7 +1532,8 @@ MaybeLocal<Object> Shell::FetchModuleSource(Local<Module> referrer,
     return MaybeLocal<Object>();
   }
 
-  auto file = ReadFileData(isolate, module_specifier.c_str());
+  std::optional<std::string> file =
+      ReadFileData(isolate, module_specifier.c_str());
   if (!file) {
     std::ostringstream msg;
     msg << "d8: Error reading module from "
@@ -1543,9 +1551,9 @@ MaybeLocal<Object> Shell::FetchModuleSource(Local<Module> referrer,
   switch (module_type) {
     case ModuleType::kWebAssembly: {
       if (!v8::WasmModuleObject::Compile(
-               isolate,
-               std::span<const uint8_t>(static_cast<uint8_t*>(file->memory()),
-                                        file->size()))
+               isolate, std::span<const uint8_t>(
+                            reinterpret_cast<const uint8_t*>(file->data()),
+                            file->size()))
                .ToLocal(&module_source)) {
         return MaybeLocal<Object>();
       }
@@ -1586,7 +1594,7 @@ MaybeLocal<Module> Shell::FetchModuleTree(Local<Module> referrer,
       GetModuleDataFromContext(context);
   DCHECK_IMPLIES(referrer.IsEmpty(), module_data->inserted_modules.empty());
   MaybeLocal<String> source_text;
-  std::unique_ptr<base::OS::MemoryMappedFile> raw_file;
+  std::optional<std::string> raw_file;
 
   bool found_in_bundle = false;
   if (options.bundle) {
@@ -1698,11 +1706,11 @@ MaybeLocal<Module> Shell::FetchModuleTree(Local<Module> referrer,
         isolate, resource_name, export_names, Shell::TextModuleEvaluationSteps,
         source_text.ToLocalChecked());
   } else if (module_type == ModuleType::kBytes) {
-    CHECK(raw_file);
+    CHECK(raw_file.has_value());
     Local<v8::ArrayBuffer> buffer =
         v8::ArrayBuffer::New(isolate, raw_file->size());
-    if (raw_file->size() > 0) {
-      memcpy(buffer->GetBackingStore()->Data(), raw_file->memory(),
+    if (!raw_file->empty()) {
+      memcpy(buffer->GetBackingStore()->Data(), raw_file->data(),
              raw_file->size());
     }
     i::DirectHandle<i::JSArrayBuffer> i_buffer =
@@ -2439,17 +2447,21 @@ bool Shell::LoadJSON(Isolate* isolate, const char* file_name) {
 
 PerIsolateData::PerIsolateData(Isolate* isolate) : isolate_(isolate) {
   isolate->SetData(0, this);
+#ifdef V8_ENABLE_PROMISE_HOOKS
   if (i::v8_flags.expose_async_hooks) {
     async_hooks_wrapper_ = new AsyncHooks(isolate);
   }
+#endif
   ignore_unhandled_promises_ = false;
 }
 
 PerIsolateData::~PerIsolateData() {
   isolate_->SetData(0, nullptr);  // Not really needed, just to be sure...
+#ifdef V8_ENABLE_PROMISE_HOOKS
   if (i::v8_flags.expose_async_hooks) {
     delete async_hooks_wrapper_;  // This uses the isolate
   }
+#endif
   for (DynamicImportData* data : import_data_) {
     delete data;
   }
@@ -2459,13 +2471,9 @@ void PerIsolateData::RemoveUnhandledPromise(Local<Promise> promise) {
   if (ignore_unhandled_promises_) return;
   // Remove handled promises from the list
   DCHECK_EQ(Isolate::GetCurrent(), isolate_);
-  for (auto it = unhandled_promises_.begin(); it != unhandled_promises_.end();
-       ++it) {
-    v8::Local<v8::Promise> unhandled_promise = std::get<0>(*it).Get(isolate_);
-    if (unhandled_promise == promise) {
-      unhandled_promises_.erase(it--);
-    }
-  }
+  std::erase_if(unhandled_promises_, [&](const auto& entry) {
+    return std::get<0>(entry).Get(isolate_) == promise;
+  });
 }
 
 void PerIsolateData::AddUnhandledPromise(Local<Promise> promise,
@@ -2478,10 +2486,25 @@ void PerIsolateData::AddUnhandledPromise(Local<Promise> promise,
                                    v8::Global<v8::Value>(isolate_, exception));
 }
 
+namespace {
+
+// Returns true if a termination exception is currently pending OR if
+// `isolate->TerminateExecution()` was re-requested on the stack guard before
+// a TryCatch cleared the termination exception on exit (see ExecuteSource,
+// ExecuteModule, and ProcessMessages).
+bool IsExecutionTerminatingOrRequested(Isolate* isolate) {
+  return isolate->IsExecutionTerminating() ||
+         reinterpret_cast<i::Isolate*>(isolate)
+             ->stack_guard()
+             ->CheckTerminateExecution();
+}
+
+}  // namespace
+
 int PerIsolateData::HandleUnhandledPromiseRejections() {
   // Avoid recursive calls to HandleUnhandledPromiseRejections.
   if (ignore_unhandled_promises_) return 0;
-  if (isolate_->IsExecutionTerminating()) return 0;
+  if (IsExecutionTerminatingOrRequested(isolate_)) return 0;
   ignore_unhandled_promises_ = true;
   v8::HandleScope scope(isolate_);
   // Ignore promises that get added during error reporting.
@@ -3010,6 +3033,9 @@ MaybeLocal<Context> Shell::CreateRealm(
   if (context.IsEmpty()) return MaybeLocal<Context>();
   DCHECK(!try_catch.HasCaught());
   InitializeModuleEmbedderData(context);
+#ifdef V8_ENABLE_EXPERIMENTAL_MOCK_DOM
+  if (UseMockDOM()) mock_dom::InitializeContext(isolate, context);
+#endif  // V8_ENABLE_EXPERIMENTAL_MOCK_DOM
 
   if (index < 0) {
     index = static_cast<int>(data->realms_.size());
@@ -3388,29 +3414,41 @@ void Shell::InstallConditionalFeatures(
 // lifetime events of each async operation.
 void Shell::AsyncHooksCreateHook(
     const v8::FunctionCallbackInfo<v8::Value>& info) {
+#ifdef V8_ENABLE_PROMISE_HOOKS
   Local<Object> wrap =
       PerIsolateData::Get(info.GetIsolate())->GetAsyncHooks()->CreateHook(info);
   info.GetReturnValue().Set(wrap);
+#else
+  ThrowError(info.GetIsolate(), "async_hooks requires v8_enable_promise_hooks");
+#endif
 }
 
 // async_hooks.executionAsyncId() returns the asyncId of the current execution
 // context.
 void Shell::AsyncHooksExecutionAsyncId(
     const v8::FunctionCallbackInfo<v8::Value>& info) {
+#ifdef V8_ENABLE_PROMISE_HOOKS
   Isolate* isolate = info.GetIsolate();
   HandleScope handle_scope(isolate);
   info.GetReturnValue().Set(v8::Number::New(
       isolate,
       PerIsolateData::Get(isolate)->GetAsyncHooks()->GetExecutionAsyncId()));
+#else
+  ThrowError(info.GetIsolate(), "async_hooks requires v8_enable_promise_hooks");
+#endif
 }
 
 void Shell::AsyncHooksTriggerAsyncId(
     const v8::FunctionCallbackInfo<v8::Value>& info) {
+#ifdef V8_ENABLE_PROMISE_HOOKS
   Isolate* isolate = info.GetIsolate();
   HandleScope handle_scope(isolate);
   info.GetReturnValue().Set(v8::Number::New(
       isolate,
       PerIsolateData::Get(isolate)->GetAsyncHooks()->GetTriggerAsyncId()));
+#else
+  ThrowError(info.GetIsolate(), "async_hooks requires v8_enable_promise_hooks");
+#endif
 }
 
 static v8::debug::DebugDelegate dummy_delegate;
@@ -3490,9 +3528,31 @@ void Shell::SerializerDeserialize(
   }
   std::shared_ptr<BackingStore> backing_store =
       info[0].As<ArrayBuffer>()->GetBackingStore();
-  ValueDeserializer deserializer(
-      isolate, static_cast<const uint8_t*>(backing_store->Data()),
-      backing_store->ByteLength());
+  const size_t byte_length = backing_store->ByteLength();
+  const uint8_t* data = static_cast<const uint8_t*>(backing_store->Data());
+  bool using_mock_allocator = i::v8_flags.mock_arraybuffer_allocator;
+#ifdef V8_OS_LINUX
+  using_mock_allocator |= i::v8_flags.multi_mapped_mock_allocator;
+#endif
+  std::unique_ptr<uint8_t, base::FreeDeleter> data_copy;
+  if (byte_length > 0 && !using_mock_allocator) {
+    // ValueDeserializer requires input buffers outside the sandbox so
+    // concurrent in-sandbox writes cannot mutate wire bytes mid-decode.
+    constexpr size_t kMaxDeserializeBytes = size_t{1} * i::GB;
+    uint8_t* raw_copy = byte_length <= kMaxDeserializeBytes
+                            ? static_cast<uint8_t*>(base::Malloc(byte_length))
+                            : nullptr;
+    if (raw_copy == nullptr) {
+      ThrowError(isolate, "Buffer is too large to deserialize");
+      return;
+    }
+    data_copy.reset(raw_copy);
+    base::Relaxed_Memcpy(reinterpret_cast<base::Atomic8*>(raw_copy),
+                         reinterpret_cast<const base::Atomic8*>(data),
+                         byte_length);
+    data = raw_copy;
+  }
+  ValueDeserializer deserializer(isolate, data, byte_length);
   bool ok;
   if (!deserializer.ReadHeader(context).To(&ok)) return;
   Local<Value> result;
@@ -3501,6 +3561,35 @@ void Shell::SerializerDeserialize(
 }
 
 #if V8_ENABLE_WEBASSEMBLY
+
+namespace {
+
+using WasmSerializedBytesHash = std::array<uint8_t, kSizeOfSha256Digest>;
+
+// The `d8.wasm.serializeModule` and `d8.wasm.deserializeModule` APIs are
+// constrained to only allow deserializing bytes that were previously produced
+// via serialization. This is how embedders will use the API as well, and
+// deserialization cannot safely handle manipulated bytes.
+// Use SHA-256 instead of a non-cryptographic hash so neither fuzzers nor
+// automated tools can forge second preimages to feed manipulated bytes into
+// deserialization.
+base::LazyMutex wasm_serialized_bytes_mutex = LAZY_MUTEX_INITIALIZER;
+std::set<WasmSerializedBytesHash> wasm_serialized_bytes_hashes;
+
+WasmSerializedBytesHash ComputeWasmSerializedBytesHash(
+    std::span<const uint8_t> wire_bytes,
+    std::span<const uint8_t> serialized_bytes) {
+  i::Sha256Stream sha256;
+  uint64_t wire_bytes_size = wire_bytes.size();
+  sha256.Update(&wire_bytes_size, sizeof(wire_bytes_size));
+  sha256.Update(wire_bytes.data(), wire_bytes.size());
+  sha256.Update(serialized_bytes.data(), serialized_bytes.size());
+  WasmSerializedBytesHash digest;
+  sha256.Final(digest.data());
+  return digest;
+}
+
+}  // namespace
 
 void Shell::WasmSerializeModule(
     const v8::FunctionCallbackInfo<v8::Value>& info) {
@@ -3527,27 +3616,31 @@ void Shell::WasmSerializeModule(
                            ? 0
                            : wasm_serializer.GetSerializedNativeModuleSize();
 
-  Local<ArrayBuffer> array_buffer = ArrayBuffer::New(isolate, byte_length);
-
-  base::Vector<uint8_t> byte_buffer{
-      static_cast<uint8_t*>(array_buffer->GetBackingStore()->Data()),
-      byte_length};
+  // Serialize into an off-heap buffer outside the sandbox first so concurrent
+  // in-sandbox writes cannot tamper with the serialized bytes before we hash
+  // them.
+  base::UniqueArray<uint8_t> byte_buffer =
+      base::UniqueArray<uint8_t>::NewForOverwrite(byte_length);
   if (!i::v8_flags.correctness_fuzzer_suppressions &&
-      !wasm_serializer.SerializeNativeModule(byte_buffer)) {
+      !wasm_serializer.SerializeNativeModule(byte_buffer.as_span())) {
     CHECK(i::v8_flags.fuzzing);
     return;
   }
 
-  // Remember a hash of the serialized bytes. This will be used to check that
-  // only serialized bytes are accepted when deserializing.
+  // Remember a SHA-256 hash of the wire bytes and serialized bytes. This will
+  // be used to check that only previously serialized bytes are accepted when
+  // deserializing.
   {
-    size_t hash = base::Hasher{}
-                      .Add(native_module->wire_bytes().size())
-                      .AddRange(native_module->wire_bytes())
-                      .AddRange(byte_buffer)
-                      .hash();
-    base::MutexGuard mutex_guard(Shell::wasm_serialized_bytes_mutex_.Pointer());
-    Shell::wasm_serialized_bytes_hashes_.insert(hash);
+    WasmSerializedBytesHash hash = ComputeWasmSerializedBytesHash(
+        native_module->wire_bytes(), byte_buffer.as_span());
+    base::MutexGuard mutex_guard(wasm_serialized_bytes_mutex.Pointer());
+    wasm_serialized_bytes_hashes.insert(hash);
+  }
+
+  Local<ArrayBuffer> array_buffer = ArrayBuffer::New(isolate, byte_length);
+  if (byte_length > 0) {
+    base::MemCopy(array_buffer->GetBackingStore()->Data(), byte_buffer.data(),
+                  byte_length);
   }
 
   info.GetReturnValue().Set(array_buffer);
@@ -3610,21 +3703,17 @@ void Shell::WasmDeserializeModule(
       serialized_bytes_buffer->ByteLength());
 
   // Check that we only try to deserialize bytes that we previously produced via
-  // serialization.
-  // This is prone to hash collisions, but this check sufficiently prevents
-  // fuzzers from passing manipulated bytes (or bytes that do not match the wire
-  // bytes) in regular fuzzing.
+  // serialization (matching the exact wire bytes).
+  bool is_known_hash = false;
   {
-    size_t hash = base::Hasher{}
-                      .Add(wire_bytes_vec.size())
-                      .AddRange(wire_bytes_vec.as_span())
-                      .AddRange(serialized_bytes_vec.as_span())
-                      .hash();
-    base::MutexGuard mutex_guard(Shell::wasm_serialized_bytes_mutex_.Pointer());
-    if (!Shell::wasm_serialized_bytes_hashes_.count(hash)) {
-      ThrowError(isolate, "Trying to deserialize manipulated bytes");
-      return;
-    }
+    WasmSerializedBytesHash hash = ComputeWasmSerializedBytesHash(
+        wire_bytes_vec.as_span(), serialized_bytes_vec.as_span());
+    base::MutexGuard mutex_guard(wasm_serialized_bytes_mutex.Pointer());
+    is_known_hash = wasm_serialized_bytes_hashes.contains(hash);
+  }
+  if (!is_known_hash) {
+    ThrowError(isolate, "Trying to deserialize manipulated bytes");
+    return;
   }
 
   i::DirectHandle<i::WasmModuleObject> module_object;
@@ -3729,6 +3818,15 @@ void Shell::ResetIsolateStateForReprl(Isolate* isolate) {
 #ifdef V8_ENABLE_SPARKPLUG
   i_isolate->baseline_batch_compiler()->FlushForTesting();
 #endif  // V8_ENABLE_SPARKPLUG
+
+  // Discard leftover concurrent TurboFan/Maglev jobs (e.g. started while
+  // reporting unhandled rejections, or left unfinalized).
+  i_isolate->AbortConcurrentOptimization(i::BlockingBehavior::kBlock);
+  // Clear code-install interrupts set by the discarded jobs.
+  i_isolate->stack_guard()->ClearInstallCode();
+  i_isolate->stack_guard()->ClearInstallMaglevCode();
+
+  i::Protectors::ResetForReprl(i_isolate);
 }
 
 void Shell::ProfilerTriggerSample(
@@ -3881,6 +3979,7 @@ void Shell::CreateWasmMemoryMapDescriptor(
     const v8::FunctionCallbackInfo<v8::Value>& info) {
   Isolate* isolate = info.GetIsolate();
   CHECK(i::v8_flags.wasm_memory_control);
+  CHECK(!i::v8_flags.fuzzing);
   DCHECK(i::ValidateCallbackInfo(info));
   SafeUtf8Value file_name(isolate, info[0]);
   if (!file_name) return;
@@ -3958,27 +4057,152 @@ void Shell::ExecuteFile(const v8::FunctionCallbackInfo<v8::Value>& info) {
   }
 }
 
+namespace {
+
+// The delay argument of setTimeout() and setInterval(), in seconds.
+double TimerDelayInSeconds(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  if (info.Length() < 2 || !info[1]->IsNumber()) return 0;
+  double delay_ms = info[1].As<v8::Number>()->Value();
+  return delay_ms > 0 ? delay_ms / 1000 : 0;
+}
+
+void PostTimerTask(Isolate* isolate, std::unique_ptr<v8::Task> task,
+                   double delay_in_seconds) {
+  std::shared_ptr<v8::TaskRunner> runner =
+      g_platform->GetForegroundTaskRunner(isolate);
+  if (Shell::options.mock_dom) {
+    runner->PostDelayedTask(std::move(task), delay_in_seconds);
+  } else {
+    // Plain d8 ignores the delay.
+    runner->PostTask(std::move(task));
+  }
+}
+
+// False if |context| is a mock DOM page that has been navigated away from.
+bool ShouldRunTimers(Local<Context> context) {
+#ifdef V8_ENABLE_EXPERIMENTAL_MOCK_DOM
+  if (Shell::options.mock_dom) return mock_dom::ShouldRunTasks(context);
+#endif  // V8_ENABLE_EXPERIMENTAL_MOCK_DOM
+  return true;
+}
+
+void CallTimerCallback(Isolate* isolate, Local<Context> context,
+                       Local<Function> callback, int argc,
+                       Local<Value> argv[]) {
+  Context::Scope context_scope(context);
+#ifdef V8_ENABLE_EXPERIMENTAL_MOCK_DOM
+  if (Shell::options.mock_dom) {
+    // A page's callbacks are called on its window, and their exceptions go to
+    // the page's error handling.
+    TryCatch try_catch(isolate);
+    if (!callback->Call(context, context->Global(), argc, argv).IsEmpty()) {
+      return;
+    }
+    if (!try_catch.HasCaught() || try_catch.HasTerminated()) return;
+    if (!mock_dom::ReportException(isolate, context, try_catch.Exception(),
+                                   try_catch.Message())) {
+      Shell::ReportException(isolate, try_catch);
+    }
+    return;
+  }
+#endif  // V8_ENABLE_EXPERIMENTAL_MOCK_DOM
+  // An exception is reported by d8's message listener.
+  USE(callback->Call(context, Undefined(isolate), argc, argv));
+}
+
 class SetTimeoutTask : public v8::Task {
  public:
-  SetTimeoutTask(v8::Isolate* isolate, v8::Local<v8::Context> context,
+  SetTimeoutTask(v8::Isolate* isolate, int id, v8::Local<v8::Context> context,
                  v8::Local<v8::Function> callback)
       : isolate_(isolate),
+        id_(id),
         context_(isolate, context),
         callback_(isolate, callback) {}
 
   void Run() override {
+    // Not active anymore means it was cleared.
+    if (!PerIsolateData::Get(isolate_)->RemoveTimer(id_)) return;
     HandleScope scope(isolate_);
     Local<Context> context = context_.Get(isolate_);
-    Local<Function> callback = callback_.Get(isolate_);
-    Context::Scope context_scope(context);
-    USE(callback->Call(context, Undefined(isolate_), 0, nullptr));
+    if (!ShouldRunTimers(context)) return;
+    CallTimerCallback(isolate_, context, callback_.Get(isolate_), 0, nullptr);
   }
 
  private:
   v8::Isolate* isolate_;
+  int id_;
   v8::Global<v8::Context> context_;
   v8::Global<v8::Function> callback_;
 };
+
+class SetIntervalTask : public v8::Task {
+ public:
+  SetIntervalTask(v8::Isolate* isolate, int id, double delay_in_seconds,
+                  v8::Local<v8::Context> context,
+                  v8::Local<v8::Function> callback)
+      : isolate_(isolate),
+        id_(id),
+        delay_in_seconds_(delay_in_seconds),
+        context_(isolate, context),
+        callback_(isolate, callback) {}
+
+  void Run() override {
+    PerIsolateData* data = PerIsolateData::Get(isolate_);
+    if (!data->IsTimerActive(id_)) return;
+    HandleScope scope(isolate_);
+    Local<Context> context = context_.Get(isolate_);
+    Local<Function> callback = callback_.Get(isolate_);
+    if (!ShouldRunTimers(context)) {
+      data->RemoveTimer(id_);
+      return;
+    }
+    CallTimerCallback(isolate_, context, callback, 0, nullptr);
+    // The callback may have cleared the interval.
+    if (!data->IsTimerActive(id_)) return;
+    PostTimerTask(isolate_,
+                  std::make_unique<SetIntervalTask>(
+                      isolate_, id_, delay_in_seconds_, context, callback),
+                  delay_in_seconds_);
+  }
+
+ private:
+  v8::Isolate* isolate_;
+  int id_;
+  double delay_in_seconds_;
+  v8::Global<v8::Context> context_;
+  v8::Global<v8::Function> callback_;
+};
+
+class RequestAnimationFrameTask : public v8::Task {
+ public:
+  RequestAnimationFrameTask(v8::Isolate* isolate, int id,
+                            v8::Local<v8::Context> context,
+                            v8::Local<v8::Function> callback)
+      : isolate_(isolate),
+        id_(id),
+        context_(isolate, context),
+        callback_(isolate, callback) {}
+
+  void Run() override {
+    if (!PerIsolateData::Get(isolate_)->RemoveTimer(id_)) return;
+    HandleScope scope(isolate_);
+    Local<Context> context = context_.Get(isolate_);
+    if (!ShouldRunTimers(context)) return;
+    // Frame callbacks receive the frame's timestamp.
+    Local<Value> timestamp =
+        v8::Number::New(isolate_, Shell::MillisecondsSinceStart());
+    CallTimerCallback(isolate_, context, callback_.Get(isolate_), 1,
+                      &timestamp);
+  }
+
+ private:
+  v8::Isolate* isolate_;
+  int id_;
+  v8::Global<v8::Context> context_;
+  v8::Global<v8::Function> callback_;
+};
+
+}  // namespace
 
 void Shell::SetTimeout(const v8::FunctionCallbackInfo<v8::Value>& info) {
   DCHECK(i::ValidateCallbackInfo(info));
@@ -3987,8 +4211,96 @@ void Shell::SetTimeout(const v8::FunctionCallbackInfo<v8::Value>& info) {
   if (info.Length() == 0 || !info[0]->IsFunction()) return;
   Local<Function> callback = info[0].As<Function>();
   Local<Context> context = isolate->GetCurrentContext();
-  g_platform->GetForegroundTaskRunner(isolate)->PostTask(
-      std::make_unique<SetTimeoutTask>(isolate, context, callback));
+  int id = PerIsolateData::Get(isolate)->AddTimer();
+  PostTimerTask(
+      isolate, std::make_unique<SetTimeoutTask>(isolate, id, context, callback),
+      TimerDelayInSeconds(info));
+  info.GetReturnValue().Set(id);
+}
+
+void Shell::SetInterval(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  DCHECK(i::ValidateCallbackInfo(info));
+  Isolate* isolate = info.GetIsolate();
+  info.GetReturnValue().Set(v8::Number::New(isolate, 0));
+  if (info.Length() == 0 || !info[0]->IsFunction()) return;
+  Local<Function> callback = info[0].As<Function>();
+  Local<Context> context = isolate->GetCurrentContext();
+  int id = PerIsolateData::Get(isolate)->AddTimer();
+  double delay_in_seconds = TimerDelayInSeconds(info);
+  PostTimerTask(isolate,
+                std::make_unique<SetIntervalTask>(isolate, id, delay_in_seconds,
+                                                  context, callback),
+                delay_in_seconds);
+  info.GetReturnValue().Set(id);
+}
+
+void Shell::RequestAnimationFrame(
+    const v8::FunctionCallbackInfo<v8::Value>& info) {
+  DCHECK(i::ValidateCallbackInfo(info));
+  Isolate* isolate = info.GetIsolate();
+  info.GetReturnValue().Set(v8::Number::New(isolate, 0));
+  if (info.Length() == 0 || !info[0]->IsFunction()) return;
+  Local<Function> callback = info[0].As<Function>();
+  Local<Context> context = isolate->GetCurrentContext();
+  int id = PerIsolateData::Get(isolate)->AddTimer();
+  // There are no frames: the callback runs like a timer without delay.
+  PostTimerTask(isolate,
+                std::make_unique<RequestAnimationFrameTask>(isolate, id,
+                                                            context, callback),
+                0);
+  info.GetReturnValue().Set(id);
+}
+
+// Also clearInterval() and cancelAnimationFrame().
+void Shell::ClearTimeout(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  DCHECK(i::ValidateCallbackInfo(info));
+  Isolate* isolate = info.GetIsolate();
+  if (info.Length() == 0 || !info[0]->IsNumber()) return;
+  PerIsolateData::Get(isolate)->RemoveTimer(
+      info[0]->Int32Value(isolate->GetCurrentContext()).FromMaybe(0));
+}
+
+namespace {
+
+// Mock DOM tasks that have not run yet. Delayed tasks do not keep the
+// message loop going by themselves.
+std::atomic<int> g_pending_mock_dom_tasks{0};
+
+class MockDOMTask : public v8::Task {
+ public:
+  MockDOMTask(Isolate* isolate, std::function<void()> task)
+      : isolate_(isolate), task_(std::move(task)) {
+    ++g_pending_mock_dom_tasks;
+  }
+  ~MockDOMTask() override { --g_pending_mock_dom_tasks; }
+  void Run() override {
+    task_();
+    // Tasks posted by the mock DOM can queue microtasks without entering JS.
+    isolate_->PerformMicrotaskCheckpoint();
+  }
+
+ private:
+  Isolate* isolate_;
+  std::function<void()> task_;
+};
+
+}  // namespace
+
+void Shell::PostMockDOMTask(Isolate* isolate, std::function<void()> task,
+                            double delay_in_seconds) {
+  g_platform->GetForegroundTaskRunner(isolate)->PostDelayedTask(
+      std::make_unique<MockDOMTask>(isolate, std::move(task)),
+      delay_in_seconds);
+}
+
+bool Shell::UseMockDOM() {
+  // Workers get plain d8 globals; the mock DOM lives on the main isolate.
+  return options.mock_dom && Worker::GetCurrentWorker() == nullptr;
+}
+
+bool Shell::HasPendingMockDOMWork(Isolate* isolate) {
+  return g_pending_mock_dom_tasks > 0 ||
+         PerIsolateData::Get(isolate)->HasActiveTimers();
 }
 
 #ifdef V8_ENABLE_CONTINUATION_PRESERVED_EMBEDDER_DATA
@@ -4833,10 +5145,18 @@ Local<FunctionTemplate> Shell::CreateNodeTemplates(
 // Note: the result is cached per isolate (see GetOrCreateGlobalTemplate), so
 // it must not depend on the context or on state that changes after startup.
 Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
-  Local<ObjectTemplate> global_template = ObjectTemplate::New(isolate);
-  global_template->Set(Symbol::GetToStringTag(isolate),
-                       String::NewFromUtf8Literal(isolate, "global"));
-  global_template->Set(isolate, "onerror", v8::Null(isolate));
+  Local<ObjectTemplate> global_template;
+#ifdef V8_ENABLE_EXPERIMENTAL_MOCK_DOM
+  // With --experimental-mock-dom the global object is a Window, whose template
+  // comes from the mock DOM.
+  if (UseMockDOM()) global_template = mock_dom::CreateGlobalTemplate(isolate);
+#endif  // V8_ENABLE_EXPERIMENTAL_MOCK_DOM
+  if (global_template.IsEmpty()) {
+    global_template = ObjectTemplate::New(isolate);
+    global_template->Set(Symbol::GetToStringTag(isolate),
+                         String::NewFromUtf8Literal(isolate, "global"));
+    global_template->Set(isolate, "onerror", v8::Null(isolate));
+  }
   Local<FunctionTemplate> version_func_template =
       FunctionTemplate::New(isolate, Version);
   version_func_template->SetAcceptAnyReceiver(false);
@@ -4861,6 +5181,20 @@ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
                        FunctionTemplate::New(isolate, ExecuteFile));
   global_template->Set(isolate, "setTimeout",
                        FunctionTemplate::New(isolate, SetTimeout));
+  global_template->Set(isolate, "setInterval",
+                       FunctionTemplate::New(isolate, SetInterval));
+  global_template->Set(isolate, "clearTimeout",
+                       FunctionTemplate::New(isolate, ClearTimeout));
+  global_template->Set(isolate, "clearInterval",
+                       FunctionTemplate::New(isolate, ClearTimeout));
+  global_template->Set(isolate, "requestAnimationFrame",
+                       FunctionTemplate::New(isolate, RequestAnimationFrame));
+  global_template->Set(isolate, "cancelAnimationFrame",
+                       FunctionTemplate::New(isolate, ClearTimeout));
+  global_template->SetIntrinsicDataProperty(
+      String::NewFromUtf8Literal(isolate, "queueMicrotask"),
+      v8::kGlobalQueueMicrotask, v8::None);
+
   // Some Emscripten-generated code tries to call 'quit', which in turn would
   // call C's exit(). This would lead to memory leaks, because there is no way
   // we can terminate cleanly then, so we need a way to hide 'quit'.
@@ -5080,6 +5414,12 @@ Local<FunctionTemplate> Shell::GetOrCreateLeafInterfaceTypeTemplate(
 
 Local<ObjectTemplate> Shell::CreateD8Template(Isolate* isolate) {
   Local<ObjectTemplate> d8_template = ObjectTemplate::New(isolate);
+#ifdef V8_ENABLE_EXPERIMENTAL_MOCK_DOM
+  if (UseMockDOM()) {
+    d8_template->Set(isolate, "mockDom",
+                     mock_dom::CreateTestingTemplate(isolate));
+  }
+#endif  // V8_ENABLE_EXPERIMENTAL_MOCK_DOM
   {
     Local<ObjectTemplate> file_template = ObjectTemplate::New(isolate);
     file_template->Set(isolate, "read",
@@ -5089,7 +5429,10 @@ Local<ObjectTemplate> Shell::CreateD8Template(Isolate* isolate) {
     file_template->Set(isolate, "exists",
                        FunctionTemplate::New(isolate, Shell::FileExists));
 #if V8_TARGET_OS_LINUX && V8_ENABLE_WEBASSEMBLY
-    if (i::v8_flags.wasm_memory_control) {
+    // Do not expose under --fuzzing: mapping files O_RDWR with MAP_SHARED
+    // allows filesystem side effects and SIGBUS if the file is truncated
+    // while mapped (e.g. v8.prof overwritten by console.profileEnd()).
+    if (i::v8_flags.wasm_memory_control && !i::v8_flags.fuzzing) {
       file_template->Set(
           isolate, "create_wasm_memory_map_descriptor",
           FunctionTemplate::New(isolate, Shell::CreateWasmMemoryMapDescriptor));
@@ -5116,8 +5459,10 @@ Local<ObjectTemplate> Shell::CreateD8Template(Isolate* isolate) {
   {
     Local<ObjectTemplate> test_template = ObjectTemplate::New(isolate);
     // For different runs of correctness fuzzing the bytecode of a function
-    // might get flushed, resulting in spurious errors.
-    if (!i::v8_flags.correctness_fuzzer_suppressions) {
+    // might get flushed, resulting in spurious errors. With the memory
+    // corruption API, in-sandbox state can't be expected to be consistent.
+    if (!i::v8_flags.correctness_fuzzer_suppressions &&
+        !i::v8_flags.expose_memory_corruption_api) {
       test_template->Set(
           isolate, "verifySourcePositions",
           FunctionTemplate::New(isolate, TestVerifySourcePositions));
@@ -5444,6 +5789,10 @@ MaybeLocal<Context> Shell::CreateEvaluationContext(Isolate* isolate) {
   }
 #endif  // V8_ENABLE_HARDWARE_WATCHPOINT_SUPPORT
 
+#ifdef V8_ENABLE_EXPERIMENTAL_MOCK_DOM
+  if (UseMockDOM()) mock_dom::InitializeContext(isolate, context);
+#endif  // V8_ENABLE_EXPERIMENTAL_MOCK_DOM
+
   return handle_scope.Escape(context);
 }
 
@@ -5530,16 +5879,16 @@ void WriteWasmLcovData(v8::Isolate* isolate, const char* file) {
     sink << "SF:";
     sink << disasm_file_path << std::endl;
 
-    DCHECK_EQ(script_data.FunctionCount(), wasm_module->num_declared_functions);
+    DCHECK_EQ(script_data.FunctionCount(), wasm_module->num_defined_functions);
 
-    for (size_t declared_function_index = 0;
-         declared_function_index < wasm_module->num_declared_functions;
-         declared_function_index++) {
+    for (size_t defined_function_index = 0;
+         defined_function_index < wasm_module->num_defined_functions;
+         defined_function_index++) {
       debug::Coverage::FunctionData function_data =
-          script_data.GetFunctionData(declared_function_index);
+          script_data.GetFunctionData(defined_function_index);
       const i::wasm::WasmFunction& function =
           wasm_module->functions[wasm_module->num_imported_functions +
-                                 declared_function_index];
+                                 defined_function_index];
 
       // Write function stats.
       {
@@ -5548,7 +5897,7 @@ void WriteWasmLcovData(v8::Isolate* isolate, const char* file) {
         // first instruction in the function, followed by the end offset.
         int start_line = bytecode_disasm_offsets[function.code.offset()];
         uint32_t first_instruction_offset =
-            function_body_offsets[declared_function_index * 2];
+            function_body_offsets[defined_function_index * 2];
         int first_instruction_line =
             bytecode_disasm_offsets[first_instruction_offset];
         uint32_t block_count = function_data.BlockCount() == 0
@@ -5665,11 +6014,16 @@ void Shell::WriteLcovData(v8::Isolate* isolate, const char* file) {
 
 void Shell::OnExit(v8::Isolate* isolate, bool dispose) {
 #ifdef V8_ENABLE_HARDWARE_WATCHPOINT_SUPPORT
+  // Also reset watchpoints here to cover early exits via `quit()`. This is a
+  // no-op on non-main threads (e.g. Worker or `--isolate` threads).
   if (v8::Shell::options.memory_corruption_via_watchpoints) {
     ResetAllHardwareWatchpoints();
   }
 #endif  // V8_ENABLE_HARDWARE_WATCHPOINT_SUPPORT
 
+#ifdef V8_ENABLE_EXPERIMENTAL_MOCK_DOM
+  if (UseMockDOM()) mock_dom::Shutdown(isolate);
+#endif  // V8_ENABLE_EXPERIMENTAL_MOCK_DOM
   platform::NotifyIsolateShutdown(g_default_platform, isolate);
 
   if (Worker* worker = Worker::GetCurrentWorker()) {
@@ -5848,27 +6202,73 @@ V8_NOINLINE void FuzzerMonitor::UseOfUninitializedValue() {
 #endif
 }
 
+namespace {
+
+std::optional<std::string> ReadFileFromDisk(
+    const char* name, std::optional<size_t> max_size = std::nullopt) {
+  FILE* file = base::OS::FOpen(name, "rb");
+  if (file == nullptr) return std::nullopt;
+
+  constexpr size_t kDefaultChunkSize = 4 * i::KB;
+  constexpr size_t kMaxChunkSize = 1 * i::MB;
+  size_t next_chunk_size = kDefaultChunkSize;
+
+  if (fseek(file, 0, SEEK_END) == 0) {
+    long size_hint = ftell(file);  // NOLINT(runtime/int)
+    rewind(file);
+    if (size_hint > 0) {
+      size_t unsigned_hint = static_cast<size_t>(size_hint);
+      if (max_size && unsigned_hint > *max_size) {
+        base::Fclose(file);
+        FATAL("Input file too large (%zu bytes)", unsigned_hint);
+      }
+      // Read `unsigned_hint + 1` (capped) so unmodified regular files hit
+      // EOF in a single fread() without a second read syscall.
+      next_chunk_size =
+          std::clamp(unsigned_hint + 1, kDefaultChunkSize, kMaxChunkSize);
+    }
+  } else {
+    clearerr(file);
+  }
+
+  std::string result;
+  while (true) {
+    size_t offset = result.size();
+    if (max_size) {
+      next_chunk_size = std::min(next_chunk_size, *max_size - offset + 1);
+    }
+    result.resize(offset + next_chunk_size);
+    size_t bytes_read = fread(result.data() + offset, 1, next_chunk_size, file);
+    result.resize(offset + bytes_read);
+    if (max_size && result.size() > *max_size) {
+      base::Fclose(file);
+      FATAL("Input file too large (> %zu bytes)", *max_size);
+    }
+    if (bytes_read < next_chunk_size) {
+      if (ferror(file)) {
+        base::Fclose(file);
+        return std::nullopt;
+      }
+      break;
+    }
+    next_chunk_size = kMaxChunkSize;
+  }
+  base::Fclose(file);
+  return result;
+}
+
+}  // namespace
+
 std::optional<base::UniqueArray<char>> Shell::ReadChars(const char* name) {
   if (options.read_from_tcp_port >= 0) {
     return ReadCharsFromTcpPort(name);
   }
-
-  FILE* file = base::OS::FOpen(name, "rb");
-  if (file == nullptr) return std::nullopt;
-
-  fseek(file, 0, SEEK_END);
-  size_t size = ftell(file);
-  rewind(file);
-
-  auto chars = base::UniqueArray<char>::NewForOverwrite(size);
-  for (size_t i = 0; i < size;) {
-    i += fread(&chars[i], 1, size - i, file);
-    if (ferror(file)) {
-      base::Fclose(file);
-      return std::nullopt;
-    }
+  std::optional<std::string> content = ReadFileFromDisk(name);
+  if (!content) return std::nullopt;
+  auto chars = base::UniqueArray<char>::NewForOverwrite(content->size());
+  if (!content->empty()) {
+    base::MemCopy(chars.data(), content->data(), content->size());
   }
-  base::Fclose(file);
   return chars;
 }
 
@@ -5938,47 +6338,37 @@ void Shell::ReadLine(const v8::FunctionCallbackInfo<v8::Value>& info) {
 }
 
 // Reads a file into a memory blob.
-std::unique_ptr<base::OS::MemoryMappedFile> Shell::ReadFileData(
-    Isolate* isolate, const char* name, bool should_throw) {
-  std::unique_ptr<base::OS::MemoryMappedFile> file(
-      base::OS::MemoryMappedFile::open(
-          name, base::OS::MemoryMappedFile::FileMode::kReadOnly));
-  if (!file) {
+std::optional<std::string> Shell::ReadFileData(Isolate* isolate,
+                                               const char* name,
+                                               bool should_throw,
+                                               std::optional<size_t> max_size) {
+  std::optional<std::string> data = ReadFileFromDisk(name, max_size);
+  if (!data) {
     if (should_throw) {
       std::ostringstream oss;
       oss << "Error loading file: " << TruncateForError(name);
       ThrowError(isolate, oss.view());
     }
-    return nullptr;
+    return std::nullopt;
   }
-  return file;
+  return data;
 }
 
 // Reads a file into a v8 string.
 MaybeLocal<String> Shell::ReadFile(Isolate* isolate, const char* name,
                                    bool should_throw) {
-  auto file = ReadFileData(isolate, name, should_throw);
+  std::optional<std::string> file =
+      ReadFileData(isolate, name, should_throw, size_t{String::kMaxLength});
   if (!file) {
     return MaybeLocal<String>();
   }
-  size_t full_file_size = file->size();
-  if (full_file_size > size_t{String::kMaxLength}) {
-    FATAL("Input file too large (%zu bytes)", full_file_size);
-  }
   static_assert(String::kMaxLength <= i::kMaxInt);
-  int size = static_cast<int>(full_file_size);
-  char* chars = static_cast<char*>(file->memory());
-  return CreateStringFromExternalData(isolate, std::string_view(chars, size));
+  return CreateStringFromExternalData(isolate, *file);
 }
 
 // Reads a file into a std::string.
 std::optional<std::string> Shell::ReadFileToString(const char* name) {
-  std::unique_ptr<base::OS::MemoryMappedFile> file(
-      base::OS::MemoryMappedFile::open(
-          name, base::OS::MemoryMappedFile::FileMode::kReadOnly));
-  if (!file) return std::nullopt;
-  if (file->size() == 0) return std::string();
-  return std::string(static_cast<const char*>(file->memory()), file->size());
+  return ReadFileFromDisk(name);
 }
 
 void Shell::WriteChars(const char* name, uint8_t* buffer, size_t buffer_size) {
@@ -5992,7 +6382,17 @@ void Shell::RunShell(Isolate* isolate) {
   Global<Context> context;
   {
     HandleScope scope(isolate);
-    context.Reset(isolate, Local<Context>::New(isolate, evaluation_context_));
+    Local<Context> local_context =
+        Local<Context>::New(isolate, evaluation_context_);
+    if (local_context.IsEmpty()) {
+      if (!CreateEvaluationContext(isolate).ToLocal(&local_context)) {
+        DCHECK(isolate->IsExecutionTerminating());
+        return;
+      }
+      evaluation_context_.Reset(isolate, local_context);
+      stringify_function_.Reset();
+    }
+    context.Reset(isolate, local_context);
   }
   PerIsolateData::RealmScope realm_scope(isolate, context);
   printf("V8 version %s\n", V8::GetVersion());
@@ -6011,6 +6411,7 @@ void Shell::RunShell(Isolate* isolate) {
       CHECK_EQ(success, !global_result.IsEmpty());
     }
     if (!FinishExecuting(isolate, context)) success = false;
+    if (IsExecutionTerminatingOrRequested(isolate)) break;
     if (success) {
       HandleScope scope(isolate);
       Context::Scope context_scope(context.Get(isolate));
@@ -6031,6 +6432,14 @@ void Shell::RunShell(Isolate* isolate) {
     }
   }
   printf("\n");
+#ifdef V8_ENABLE_HARDWARE_WATCHPOINT_SUPPORT
+  // Reset any watchpoints armed during the interactive shell session before
+  // post-shell teardown (e.g. `cpu_profiler->StopProfiling` and the final
+  // shutdown `CollectGarbage`).
+  if (options.memory_corruption_via_watchpoints) {
+    ResetAllHardwareWatchpoints();
+  }
+#endif  // V8_ENABLE_HARDWARE_WATCHPOINT_SUPPORT
 }
 
 
@@ -6700,15 +7109,20 @@ void Worker::ProcessMessages() {
   i::SaveAndSwitchContext saved_context(i_isolate, {});
   SealHandleScope shs(isolate_);
 
+  DCHECK(!isolate_->IsExecutionTerminating());
   TryCatch try_catch(isolate_);
   try_catch.SetVerbose(true);
 
   while (is_running() && v8::platform::PumpMessageLoop(
                              g_default_platform, isolate_,
                              platform::MessageLoopBehavior::kWaitForWork)) {
-    if (try_catch.HasCaught()) return;
+    if (try_catch.HasCaught() || isolate_->IsExecutionTerminating()) return;
     if (is_running()) {
       MicrotasksScope::PerformCheckpoint(isolate_);
+      // A microtask can also terminate execution (e.g. by handling a
+      // termination interrupt scheduled by the previous task). Do not run
+      // further tasks in that case; they would enter V8 while terminating.
+      if (try_catch.HasCaught() || isolate_->IsExecutionTerminating()) return;
     }
   }
 }
@@ -6834,7 +7248,7 @@ void Worker::ExecuteInThread() {
                                    file_name, Shell::kReportExceptions);
         }
         if (!Shell::FinishExecuting(isolate_, context_)) success = false;
-        if (success) {
+        if (success && !IsExecutionTerminatingOrRequested(isolate_)) {
           bool handler_present;
           {
             HandleScope scope(isolate_);
@@ -7048,6 +7462,7 @@ bool Shell::SetOptions(int argc, char* argv[]) {
                FlagMatches("--sandbox-fuzzing", &argv[i], KeepFlag{true}) ||
                FlagMatches("--sandbox-trap-fuzzing", &argv[i],
                            KeepFlag{true}) ||
+               FlagMatches("--hole-fuzzing", &argv[i], KeepFlag{true}) ||
                FlagMatches("--allow-natives-for-differential-fuzzing", &argv[i],
                            KeepFlag{true})) {
       // Match --fuzzing and all V8 flags that imply --fuzzing. V8 flag
@@ -7104,6 +7519,8 @@ bool Shell::SetOptions(int argc, char* argv[]) {
       // TODO(v8:3351): Invoking weak callbacks does not always collect all
       // available garbage.
       options.send_idle_notification = true;
+    } else if (FlagMatches("--no-invoke-weak-callbacks", &argv[i])) {
+      options.invoke_weak_callbacks = false;
     } else if (FlagMatches("--omit-quit", &argv[i])) {
       options.omit_quit = true;
     } else if (FlagMatches("--no-wait-for-background-tasks", &argv[i])) {
@@ -7208,6 +7625,15 @@ bool Shell::SetOptions(int argc, char* argv[]) {
 #endif  // V8_OS_POSIX
     } else if (FlagMatches("--enable-os-system", &argv[i])) {
       options.enable_os_system = true;
+    } else if (FlagMatches("--experimental-mock-dom", &argv[i])) {
+#ifdef V8_ENABLE_EXPERIMENTAL_MOCK_DOM
+      options.mock_dom = true;
+#else
+      fprintf(stderr,
+              "--experimental-mock-dom needs a d8 built with the GN arg "
+              "v8_enable_experimental_mock_dom = true.\n");
+      return false;
+#endif  // V8_ENABLE_EXPERIMENTAL_MOCK_DOM
     } else if (FlagMatches("--no-apply-priority", &argv[i])) {
       options.apply_priority = false;
     } else if (FlagWithArgMatches("--thread-pool-size", &flag_value, argc, argv,
@@ -7280,6 +7706,8 @@ bool Shell::SetOptions(int argc, char* argv[]) {
 #endif  // V8_ENABLE_WEBASSEMBLY
     } else if (FlagMatches("--expose-fast-api", &argv[i])) {
       options.expose_fast_api = true;
+    } else if (FlagMatches("--print-fuzzing-natives", &argv[i])) {
+      options.print_fuzzing_natives = true;
     } else {
 #ifdef V8_TARGET_OS_WIN
       Shell::PreProcessUnicodeFilenameArg(argv, i);
@@ -7335,6 +7763,7 @@ bool Shell::SetOptions(int argc, char* argv[]) {
   handle_unsafe_d8_flag(options.enable_os_system);
   handle_unsafe_d8_flag(options.snapshot_blob);
   handle_unsafe_d8_flag(options.icu_data_file);
+  handle_unsafe_d8_flag(options.interactive_shell);
 #ifdef V8_OS_LINUX
   handle_unsafe_d8_flag(options.perf_ctl_fd);
   handle_unsafe_d8_flag(options.perf_ack_fd);
@@ -7418,6 +7847,12 @@ bool Shell::SetOptions(int argc, char* argv[]) {
   if (i::v8_flags.stress_snapshot && options.expose_fast_api &&
       check_d8_flag_contradictions) {
     FATAL("Flag --expose-fast-api is incompatible with --stress-snapshot.");
+  }
+
+  if (!i::v8_flags.turbo_fast_api_calls && options.expose_fast_api &&
+      check_d8_flag_contradictions) {
+    ReportFlagError("Flag --%s is incompatible with --no-turbo-fast-api-calls.",
+                    options.expose_fast_api.name());
   }
 
   if (options.trace_enabled && i::v8_flags.predictable) {
@@ -7654,6 +8089,16 @@ bool Shell::RunMainIsolate(v8::Isolate* isolate, bool keep_context_alive,
     global_context.Get(isolate)->Exit();
   }
   if (!FinishExecuting(isolate, global_context)) success = false;
+#ifdef V8_ENABLE_HARDWARE_WATCHPOINT_SUPPORT
+  // Reset watchpoints and release watched objects once script execution
+  // finishes so post-execution harness steps (e.g. `WriteLcovData`,
+  // `CollectGarbage` with `--invoke-weak-callbacks`, `--stress-snapshot`),
+  // subsequent REPRL/stress iterations, and `--cache=code` temporary isolate
+  // disposal do not run with active watchpoints or stale global handles.
+  if (options.memory_corruption_via_watchpoints) {
+    ResetAllHardwareWatchpoints();
+  }
+#endif  // V8_ENABLE_HARDWARE_WATCHPOINT_SUPPORT
   WriteLcovData(isolate, options.lcov_file);
   return success;
 }
@@ -7715,16 +8160,25 @@ bool ProcessMessages(
   try_catch.SetVerbose(true);
   bool exit_with_success = true;
 
+  auto handle_termination = [&]() {
+    if (!isolate->IsExecutionTerminating()) return false;
+    // Re-request termination before `try_catch` clears the termination
+    // exception on exit so callers such as Worker::ExecuteInThread observe that
+    // execution was terminated.
+    isolate->TerminateExecution();
+    return true;
+  };
+
   while (true) {
     bool ran_a_task =
         v8::platform::PumpMessageLoop(g_default_platform, isolate, behavior());
-    if (isolate->IsExecutionTerminating()) return exit_with_success;
+    if (handle_termination()) return exit_with_success;
     if (try_catch.HasCaught()) {
       exit_with_success = false;
       try_catch.Reset();
     }
     if (ran_a_task) MicrotasksScope::PerformCheckpoint(isolate);
-    if (isolate->IsExecutionTerminating()) return exit_with_success;
+    if (handle_termination()) return exit_with_success;
 
     // In predictable mode we push all background tasks into the foreground
     // task queue of the {kProcessGlobalPredictablePlatformWorkerTaskQueue}
@@ -7737,15 +8191,15 @@ bool ProcessMessages(
           g_default_platform, kProcessGlobalPredictablePlatformWorkerTaskQueue,
           platform::MessageLoopBehavior::kDoNotWait)) {
         ran_a_task = true;
+        if (handle_termination()) return exit_with_success;
         if (inner_try_catch.HasCaught()) return false;
-        if (isolate->IsExecutionTerminating()) return exit_with_success;
       }
     }
 
     if (!ran_a_task) {
       if (!wait_for_background_tasks) break;
       if (!FinalizeBackgroundCompilationJobs(i_isolate)) break;
-      if (isolate->IsExecutionTerminating()) {
+      if (handle_termination()) {
         return exit_with_success;
       }
       DCHECK(!try_catch.HasCaught());
@@ -7754,8 +8208,8 @@ bool ProcessMessages(
   if (g_default_platform->IdleTasksEnabled(isolate)) {
     v8::platform::RunIdleTasks(g_default_platform, isolate,
                                50.0 / base::Time::kMillisecondsPerSecond);
+    if (handle_termination()) return exit_with_success;
     if (try_catch.HasCaught()) return false;
-    if (isolate->IsExecutionTerminating()) return exit_with_success;
   }
   return exit_with_success;
 }
@@ -7768,6 +8222,9 @@ bool Shell::CompleteMessageLoop(Isolate* isolate) {
       return platform::MessageLoopBehavior::kWaitForWork;
     }
     if (PerIsolateData::Get(isolate)->HasRunningSubscribedWorkers()) {
+      return platform::MessageLoopBehavior::kWaitForWork;
+    }
+    if (options.mock_dom && Shell::HasPendingMockDOMWork(isolate)) {
       return platform::MessageLoopBehavior::kWaitForWork;
     }
     return platform::MessageLoopBehavior::kDoNotWait;
@@ -8207,6 +8664,13 @@ int Shell::Main(int argc, char* argv[]) {
 
   if (!v8::Shell::SetOptions(argc, argv)) return 1;
 
+  if (options.print_fuzzing_natives) {
+    i::FlagList::EnforceFlagImplications();
+    i::StdoutStream os;
+    i::Runtime::PrintFuzzingNatives(os);
+    return 0;
+  }
+
 #ifdef V8_ENABLE_HARDWARE_WATCHPOINT_SUPPORT
   if (v8::Shell::options.memory_corruption_via_watchpoints) {
     bool enable_tracing =
@@ -8595,11 +9059,6 @@ int Shell::Main(int argc, char* argv[]) {
               // Isolate to avoid retaining stray tasks with v8::Global pointing
               // into a reclaimed Isolate.
               platform::NotifyIsolateShutdown(g_default_platform, isolate2);
-#ifdef V8_ENABLE_HARDWARE_WATCHPOINT_SUPPORT
-              if (Shell::options.memory_corruption_via_watchpoints) {
-                ResetAllHardwareWatchpoints();
-              }
-#endif  // V8_ENABLE_HARDWARE_WATCHPOINT_SUPPORT
               isolate2->Dispose();
             });
 
@@ -8620,6 +9079,13 @@ int Shell::Main(int argc, char* argv[]) {
         result = RunBundleReprl(isolate);
       } else {
         result = RunMain(isolate, /*last_run=*/true);
+#ifdef V8_ENABLE_EXPERIMENTAL_MOCK_DOM
+        if (options.mock_dom && mock_dom::UncaughtErrorCount() > 0) {
+          printf("%d uncaught error(s) in --experimental-mock-dom page code.\n",
+                 mock_dom::UncaughtErrorCount());
+          result = 1;
+        }
+#endif  // V8_ENABLE_EXPERIMENTAL_MOCK_DOM
       }
 
       // Run interactive shell if explicitly requested or if no script has been

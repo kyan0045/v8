@@ -150,6 +150,8 @@ using Variable = SnapshotTable<OpIndex, VariableData>::Key;
   V(WasmAllocateArray)                    \
   V(WasmAllocateStruct)                   \
   V(WasmRefFunc)                          \
+  V(WasmRefI31)                           \
+  V(WasmI31Get)                           \
   V(StringAsWtf16)                        \
   V(StringPrepareForGetCodeUnit)          \
   V(ProcessWasmArgument)
@@ -334,7 +336,6 @@ using Variable = SnapshotTable<OpIndex, VariableData>::Key;
   IF_WASM(V, SetStackPointer)                \
   IF_WASM(V, MemoryCopy)                     \
   IF_WASM(V, MemoryFill)                     \
-  IF_WASM(V, WasmFXArgBuffer)                \
   V(Phi)                                     \
   V(FrameState)                              \
   V(Call)                                    \
@@ -748,11 +749,16 @@ struct __attribute__((packed)) OpEffects {
     result.consumes.control_flow = true;
     return result;
   }
-  // Writing heap memory that existed before the operation started. Initializing
-  // newly allocated memory doesn't count.
-  constexpr OpEffects CanWriteHeapMemory() const {
+  // Like `CanWriteHeapMemory()`, but the heap write is an internal cache or
+  // memoization update (e.g., caching a string's hash in
+  // `Name::raw_hash_field_`, internalizing a string key in place, or caching a
+  // JS wrapper) that is not language-observable if the operation is removed
+  // when unused. Unlike `CanWriteHeapMemory()`, this does not set
+  // `required_when_unused`, so the operation remains eliminatable unless
+  // another effect requires it, while still modeling `store_heap_memory` for
+  // load elimination, GVN, and scheduling when live.
+  constexpr OpEffects CanWriteHeapMemoryIfUsed() const {
     OpEffects result = *this;
-    result.required_when_unused = true;
     result.produces.store_heap_memory = true;
     // Do not reorder before stores.
     result.consumes.store_heap_memory = true;
@@ -761,6 +767,11 @@ struct __attribute__((packed)) OpEffects {
     // Do not move before deopting or aborting operations.
     result.consumes.control_flow = true;
     return result;
+  }
+  // Writing heap memory that existed before the operation started. Initializing
+  // newly allocated memory doesn't count.
+  constexpr OpEffects CanWriteHeapMemory() const {
+    return CanWriteHeapMemoryIfUsed().RequiredWhenUnused();
   }
   // Writing any memory or other output, on- or off-heap.
   constexpr OpEffects CanWriteMemory() const {
@@ -1432,8 +1443,8 @@ struct FixedArityOperationT : OperationT<Derived> {
   V(word64_popcnt, Word64Popcnt)                           \
   V(word32_reverse_bits, Word32ReverseBits)                \
   V(word64_reverse_bits, Word64ReverseBits)                \
-  V(float32_select, Float32Select)                         \
-  V(float64_select, Float64Select)                         \
+  V(float32_cmove, Float32Select)                          \
+  V(float64_cmove, Float64Select)                          \
   V(float64_min_max, Float64MinMax)                        \
   V(int32_abs_with_overflow, Int32AbsWithOverflow)         \
   V(int64_abs_with_overflow, Int64AbsWithOverflow)         \
@@ -1441,8 +1452,8 @@ struct FixedArityOperationT : OperationT<Derived> {
   V(word64_rol, Word64Rol)                                 \
   V(word64_rol_lowerable, Word64RolLowerable)              \
   V(sat_conversion_is_safe, SatConversionIsSafe)           \
-  V(word32_select, Word32Select)                           \
-  V(word64_select, Word64Select)                           \
+  V(word32_cmove, Word32Select)                            \
+  V(word64_cmove, Word64Select)                            \
   V(float16_mem_access, Float16MemAccess)                  \
   V(float16_raw_bits_conversion, Float16RawBitsConversion) \
   V(float16_arithmetic, Float16Arithmetic)
@@ -2731,16 +2742,16 @@ struct SelectOp : FixedArityOperationT<3, SelectOp> {
     if (implem == Implementation::kForceCMove) {
       switch (rep.value()) {
         case RegisterRepresentation::Enum::kWord32:
-          DCHECK(SupportedOperations::word32_select());
+          DCHECK(SupportedOperations::word32_cmove());
           break;
         case RegisterRepresentation::Enum::kWord64:
-          DCHECK(SupportedOperations::word64_select());
+          DCHECK(SupportedOperations::word64_cmove());
           break;
         case RegisterRepresentation::Enum::kFloat32:
-          DCHECK(SupportedOperations::float32_select());
+          DCHECK(SupportedOperations::float32_cmove());
           break;
         case RegisterRepresentation::Enum::kFloat64:
-          DCHECK(SupportedOperations::float64_select());
+          DCHECK(SupportedOperations::float64_cmove());
           break;
 
         case RegisterRepresentation::Enum::kCompressed:
@@ -4459,28 +4470,6 @@ struct MemoryFillOp : FixedArityOperationT<3, MemoryFillOp> {
   V<Word32> value() const { return input<Word32>(1); }
   V<WordPtr> num_bytes() const { return input<WordPtr>(2); }
 };
-
-// Materialize the arg buffer passed from the suspend instruction to the
-// target effect handler, similar to how we materialize the exception or
-// continuation object in CatchBlockBeginOp.
-struct WasmFXArgBufferOp : FixedArityOperationT<0, WasmFXArgBufferOp> {
-  // This op should always appear at the start of a wasm effect handler block,
-  // when the fixed register has not been clobbered yet.
-  // Conservatively assume arbitrary side effects to prevent reordering.
-  static constexpr OpEffects effects = OpEffects().CanCallAnything();
-
-  base::Vector<const RegisterRepresentation> outputs_rep() const {
-    return RepVector<RegisterRepresentation::WordPtr()>();
-  }
-
-  base::Vector<const MaybeRegisterRepresentation> inputs_rep(
-      ZoneVector<MaybeRegisterRepresentation>& storage) const {
-    return {};
-  }
-
-  WasmFXArgBufferOp() : Base() {}
-  auto options() const { return std::tuple{}; }
-};
 #endif  // V8_ENABLE_WEBASSEMBLY
 
 struct MajorGCForCompilerTestingOp
@@ -5340,6 +5329,7 @@ struct ObjectIsNumericValueOp
 struct ConvertOp : FixedArityOperationT<1, ConvertOp> {
   enum class Kind : uint8_t {
     kObject,
+    kHeapObject,
     kBoolean,
     kNumber,
     kNumberOrOddball,
@@ -5999,6 +5989,7 @@ struct DebugPrintOp : OperationT<DebugPrintOp> {
                                            .CanChangeControlFlow()
                                            .CanDependOnChecks()
                                            .CanReadMemory()
+                                           .CanAllocate()
                                            .RequiredWhenUnused();
   base::Vector<const RegisterRepresentation> outputs_rep() const { return {}; }
 
@@ -7210,15 +7201,20 @@ struct Float64SameValueOp : FixedArityOperationT<2, Float64SameValueOp> {
 
 struct FastApiCallParameters : public NON_EXPORTED_BASE(ZoneObject) {
   FastApiCallFunction c_function;
+  FeedbackSource feedback;
 
   const CFunctionInfo* c_signature() const { return c_function.signature; }
+  bool NeedsEagerFrameState() const {
+    return fast_api_call::NeedsEagerFrameState(c_signature());
+  }
 
-  explicit FastApiCallParameters(FastApiCallFunction c_function)
-      : c_function(c_function) {}
+  FastApiCallParameters(FastApiCallFunction c_function, FeedbackSource feedback)
+      : c_function(c_function), feedback(feedback) {}
 
   static const FastApiCallParameters* Create(FastApiCallFunction c_function,
+                                             FeedbackSource feedback,
                                              Zone* graph_zone) {
-    return graph_zone->New<FastApiCallParameters>(c_function);
+    return graph_zone->New<FastApiCallParameters>(c_function, feedback);
   }
 };
 
@@ -7232,23 +7228,30 @@ struct FastApiCallOp : OperationT<FastApiCallOp> {
 
   static constexpr OpEffects effects = OpEffects().CanCallAnything();
 
-  // There are three inputs that are not parameters, the frame state, the data
-  // argument, and the context.
-  static constexpr int kNumNonParamInputs = 3;
+  bool HasEagerFrameState() const { return parameters->NeedsEagerFrameState(); }
+
+  // There are three inputs that are not parameters (the lazy frame state, the
+  // data argument, and the context), plus an optional eager frame state when
+  // the signature has kPointer or kSeqOneByteString arguments.
+  int NumNonParamInputs() const { return 3 + HasEagerFrameState(); }
 
   // The outputs are produced by the `DidntThrow` operation.
   base::Vector<const RegisterRepresentation> outputs_rep() const { return {}; }
 
   base::Vector<const MaybeRegisterRepresentation> inputs_rep(
       ZoneVector<MaybeRegisterRepresentation>& storage) const {
-    DCHECK_EQ(inputs().size(),
-              kNumNonParamInputs + parameters->c_signature()->ArgumentCount());
+    const int num_non_param_inputs = NumNonParamInputs();
+    DCHECK_EQ(inputs().size(), num_non_param_inputs +
+                                   parameters->c_signature()->ArgumentCount());
     storage.resize(inputs().size());
     storage[0] = MaybeRegisterRepresentation::None();
-    storage[1] = MaybeRegisterRepresentation::Tagged();
-    storage[2] = MaybeRegisterRepresentation::Tagged();
+    if (HasEagerFrameState()) {
+      storage[1] = MaybeRegisterRepresentation::None();
+    }
+    storage[1 + HasEagerFrameState()] = MaybeRegisterRepresentation::Tagged();
+    storage[2 + HasEagerFrameState()] = MaybeRegisterRepresentation::Tagged();
     for (unsigned i = 0; i < parameters->c_signature()->ArgumentCount(); ++i) {
-      storage[i + kNumNonParamInputs] = argument_representation(i);
+      storage[i + num_non_param_inputs] = argument_representation(i);
     }
     return base::VectorOf(storage);
   }
@@ -7293,47 +7296,70 @@ struct FastApiCallOp : OperationT<FastApiCallOp> {
 
   V<LazyFrameState> frame_state() const { return input<LazyFrameState>(0); }
 
-  V<Object> data_argument() const { return input<Object>(1); }
-
-  V<Context> context() const { return input<Context>(2); }
-
-  base::Vector<const OpIndex> arguments() const {
-    return inputs().SubVector(kNumNonParamInputs, inputs().size());
+  OptionalV<EagerFrameState> eager_frame_state() const {
+    return HasEagerFrameState() ? input<EagerFrameState>(1)
+                                : OptionalV<EagerFrameState>::Nullopt();
   }
 
-  FastApiCallOp(V<LazyFrameState> frame_state, V<Object> data_argument,
-                V<Context> context, base::Vector<const OpIndex> arguments,
+  V<Object> data_argument() const {
+    return input<Object>(1 + HasEagerFrameState());
+  }
+
+  V<Context> context() const {
+    return input<Context>(2 + HasEagerFrameState());
+  }
+
+  base::Vector<const OpIndex> arguments() const {
+    return inputs().SubVector(NumNonParamInputs(), inputs().size());
+  }
+
+  FastApiCallOp(V<LazyFrameState> frame_state,
+                OptionalV<EagerFrameState> eager_frame_state,
+                V<Object> data_argument, V<Context> context,
+                base::Vector<const OpIndex> arguments,
                 const FastApiCallParameters* parameters,
                 base::Vector<const RegisterRepresentation> out_reps)
-      : Base(kNumNonParamInputs + arguments.size()),
+      : Base(3 + eager_frame_state.valid() + arguments.size()),
         parameters(parameters),
         out_reps(out_reps),
         lazy_deopt_on_throw(LazyDeoptOnThrow{false}) {
+    DCHECK_EQ(eager_frame_state.valid(), parameters->NeedsEagerFrameState());
     base::Vector<OpIndex> inputs = this->inputs();
     inputs[0] = frame_state;
-    inputs[1] = data_argument;
-    inputs[2] = context;
-    inputs.SubVector(kNumNonParamInputs, kNumNonParamInputs + arguments.size())
+    if (eager_frame_state.valid()) {
+      inputs[1] = eager_frame_state.value();
+    }
+    inputs[1 + eager_frame_state.valid()] = data_argument;
+    inputs[2 + eager_frame_state.valid()] = context;
+    inputs
+        .SubVector(3 + eager_frame_state.valid(),
+                   3 + eager_frame_state.valid() + arguments.size())
         .OverwriteWith(arguments);
   }
 
   template <typename Fn, typename Mapper>
   V8_INLINE auto Explode(Fn fn, Mapper& mapper) const {
     V<LazyFrameState> mapped_frame_state = mapper.Map(frame_state());
+    OptionalV<EagerFrameState> mapped_eager_frame_state =
+        OptionalV<EagerFrameState>::Cast(mapper.Map(eager_frame_state()));
     OpIndex mapped_data_argument = mapper.Map(data_argument());
     V<Context> mapped_context = mapper.Map(context());
     auto mapped_arguments = mapper.template Map<8>(arguments());
-    return fn(mapped_frame_state, mapped_data_argument, mapped_context,
+    return fn(mapped_frame_state, mapped_eager_frame_state,
+              mapped_data_argument, mapped_context,
               base::VectorOf(mapped_arguments), parameters, out_reps);
   }
 
   static FastApiCallOp& New(
-      Graph* graph, V<LazyFrameState> frame_state, V<Object> data_argument,
+      Graph* graph, V<LazyFrameState> frame_state,
+      OptionalV<EagerFrameState> eager_frame_state, V<Object> data_argument,
       V<Context> context, base::Vector<const OpIndex> arguments,
       const FastApiCallParameters* parameters,
       base::Vector<const RegisterRepresentation> out_reps) {
-    return Base::New(graph, kNumNonParamInputs + arguments.size(), frame_state,
-                     data_argument, context, arguments, parameters, out_reps);
+    DCHECK_EQ(eager_frame_state.valid(), parameters->NeedsEagerFrameState());
+    return Base::New(graph, 3 + eager_frame_state.valid() + arguments.size(),
+                     frame_state, eager_frame_state, data_argument, context,
+                     arguments, parameters, out_reps);
   }
 
   // out_reps[0] is always word32.
@@ -7485,10 +7511,11 @@ struct FindOrderedHashEntryOp
       case Kind::kFindOrderedHashSetEntry:
         // Looking up a string key can internalize it in place into a
         // ThinString, overwriting its payload (e.g., ConsString::first_).
+        // The write is unobservable if the lookup result is unused.
         return OpEffects()
             .CanDependOnChecks()
             .CanReadMemory()
-            .CanWriteHeapMemory()
+            .CanWriteHeapMemoryIfUsed()
             .CanAllocate();
       case Kind::kFindOrderedHashMapEntryForInt32Key:
         return OpEffects().CanDependOnChecks().CanReadMemory();
@@ -7665,8 +7692,6 @@ struct RootConstantOp : FixedArityOperationT<0, RootConstantOp> {
     return {};
   }
 
-  void Validate(const Graph& graph) const {}
-
   auto options() const { return std::tuple{index}; }
 };
 
@@ -7772,10 +7797,6 @@ struct AssertNotNullOp : OperationT<AssertNotNullOp> {
   base::Vector<const MaybeRegisterRepresentation> inputs_rep(
       ZoneVector<MaybeRegisterRepresentation>& storage) const {
     return MaybeRepVector<MaybeRegisterRepresentation::Tagged()>();
-  }
-
-  void Validate(const Graph& graph) const {
-    // TODO(14108): Validate.
   }
 
   auto options() const { return std::tuple{type, trap_id}; }
@@ -7993,9 +8014,11 @@ struct AnyConvertExternOp : FixedArityOperationT<1, AnyConvertExternOp> {
   bool is_nullable;
 
   static constexpr OpEffects effects =
-      SmiValuesAre31Bits()
-          ? OpEffects().CanReadMemory()
-          : OpEffects().CanReadMemory().CanAllocateWithoutIdentity();
+      SmiValuesAre31Bits() ? OpEffects().CanDependOnChecks().CanReadMemory()
+                           : OpEffects()
+                                 .CanDependOnChecks()
+                                 .CanReadMemory()
+                                 .CanAllocateWithoutIdentity();
 
   explicit AnyConvertExternOp(V<Object> object, SharedFlag is_shared,
                               bool is_nullable)
@@ -8026,7 +8049,13 @@ struct ExternConvertAnyOp : FixedArityOperationT<1, ExternConvertAnyOp> {
   // Cares about non-null values actually being non-null. We could eliminate
   // the dependency on "checks" if we marked this as a trapping instruction
   // when necessary.
-  static constexpr OpEffects effects = OpEffects().CanDependOnChecks();
+  // May allocate a JS wrapper when converting a WasmCustomMap; the wrapper is
+  // cached on the map so repeated conversions do not create distinct
+  // identities.
+  static constexpr OpEffects effects = OpEffects()
+                                           .CanDependOnChecks()
+                                           .CanReadMemory()
+                                           .CanAllocateWithoutIdentity();
 
   explicit ExternConvertAnyOp(V<Object> object, bool is_nullable)
       : Base(object), is_nullable(is_nullable) {}
@@ -8650,7 +8679,14 @@ struct WasmAllocateStructOp : FixedArityOperationT<1, WasmAllocateStructOp> {
 };
 
 struct WasmRefFuncOp : FixedArityOperationT<1, WasmRefFuncOp> {
-  static constexpr OpEffects effects = OpEffects().CanAllocate();
+  // Reads `trusted_instance_data->func_refs()[function_index]` and, if
+  // uninitialized, lazily allocates and caches the WasmFuncRef in `func_refs`.
+  // The cache write is unobservable if the result is unused.
+  static constexpr OpEffects effects = OpEffects()
+                                           .CanDependOnChecks()
+                                           .CanReadHeapMemory()
+                                           .CanWriteHeapMemoryIfUsed()
+                                           .CanAllocate();
   uint32_t function_index;
 
   explicit WasmRefFuncOp(V<WasmTrustedInstanceData> wasm_instance,
@@ -8673,6 +8709,56 @@ struct WasmRefFuncOp : FixedArityOperationT<1, WasmRefFuncOp> {
   auto options() const { return std::tuple{function_index}; }
 };
 
+struct WasmRefI31Op : FixedArityOperationT<1, WasmRefI31Op> {
+  SharedFlag is_shared;
+
+  static constexpr OpEffects effects = OpEffects();
+
+  explicit WasmRefI31Op(V<Word32> input, SharedFlag is_shared)
+      : Base(input), is_shared(is_shared) {}
+
+  V<Word32> input() const { return Base::input<Word32>(0); }
+
+  base::Vector<const RegisterRepresentation> outputs_rep() const {
+    return RepVector<RegisterRepresentation::Tagged()>();
+  }
+
+  base::Vector<const MaybeRegisterRepresentation> inputs_rep(
+      ZoneVector<MaybeRegisterRepresentation>& storage) const {
+    return MaybeRepVector<MaybeRegisterRepresentation::Word32()>();
+  }
+
+  auto options() const { return std::tuple{is_shared}; }
+};
+
+// Extracts the signed or unsigned 31-bit integer from a non-null i31ref (Smi).
+// Any Wasm null check must be emitted beforehand (e.g. via AssertNotNullOp).
+struct WasmI31GetOp : FixedArityOperationT<1, WasmI31GetOp> {
+  bool is_signed;
+
+  static constexpr OpEffects effects = OpEffects();
+
+  explicit WasmI31GetOp(V<Smi> input, bool is_signed)
+      : Base(input), is_signed(is_signed) {}
+
+  void PrintOptions(std::ostream& os) const {
+    os << "[" << (is_signed ? "signed" : "unsigned") << "]";
+  }
+
+  V<Smi> input() const { return Base::input<Smi>(0); }
+
+  base::Vector<const RegisterRepresentation> outputs_rep() const {
+    return RepVector<RegisterRepresentation::Word32()>();
+  }
+
+  base::Vector<const MaybeRegisterRepresentation> inputs_rep(
+      ZoneVector<MaybeRegisterRepresentation>& storage) const {
+    return MaybeRepVector<MaybeRegisterRepresentation::Tagged()>();
+  }
+
+  auto options() const { return std::tuple{is_signed}; }
+};
+
 // Casts a JavaScript string to a flattened wtf16 string.
 // TODO(14108): Can we optimize stringref operations without adding this as a
 // special operations?
@@ -8681,7 +8767,8 @@ struct StringAsWtf16Op : FixedArityOperationT<1, StringAsWtf16Op> {
       OpEffects()
           // This should not float above a protective null/length check.
           .CanDependOnChecks()
-          .CanReadMemory();
+          .CanReadMemory()
+          .CanAllocateWithoutIdentity();
 
   explicit StringAsWtf16Op(V<String> string) : Base(string) {}
 
@@ -8752,10 +8839,6 @@ struct Simd128ConstantOp : FixedArityOperationT<0, Simd128ConstantOp> {
   base::Vector<const MaybeRegisterRepresentation> inputs_rep(
       ZoneVector<MaybeRegisterRepresentation>& storage) const {
     return {};
-  }
-
-  void Validate(const Graph& graph) const {
-    // TODO(14108): Validate.
   }
 
   bool IsZero() const {
@@ -10418,10 +10501,6 @@ struct Simd256ConstantOp : FixedArityOperationT<0, Simd256ConstantOp> {
     return {};
   }
 
-  void Validate(const Graph& graph) const {
-    // TODO(14108): Validate.
-  }
-
   bool IsZero() const {
     return std::memcmp(kZero, value.data(), kSimd256Size) == 0;
   }
@@ -11222,8 +11301,9 @@ inline base::Vector<const MaybeRegisterRepresentation> Operation::inputs_rep(
   UNREACHABLE();
 }
 
-bool IsUnlikelySuccessor(const Block* block, const Block* successor,
-                         const Graph& graph);
+V8_EXPORT_PRIVATE bool IsUnlikelySuccessor(const Block* block,
+                                           const Block* successor,
+                                           const Graph& graph);
 
 // Analyzers should skip (= ignore) operations for which ShouldSkipOperation
 // returns true. This happens for:
@@ -11401,8 +11481,8 @@ TURBOSHAFT_THROWING_OPERATIONS_LIST(THROWING_OP_LOOKS_VALID)
 // instance, a SmiConstant is always a Smi, and a HeapObject constant is never a
 // Smi.
 enum class IsSmiDecision : uint8_t { kUnknown, kTrue, kFalse };
-IsSmiDecision DecideObjectIsSmi(const Graph& graph, V<Object> idx,
-                                int depth = 0);
+V8_EXPORT_PRIVATE IsSmiDecision DecideObjectIsSmi(const Graph& graph,
+                                                  V<Object> idx, int depth = 0);
 
 }  // namespace v8::internal::compiler::turboshaft
 

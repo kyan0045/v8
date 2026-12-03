@@ -127,7 +127,6 @@ namespace internal {
   V(DescriptorArray)                            \
   V(DictionaryTemplateInfo)                     \
   V(DoubleStringCache)                          \
-  V(EmbedderDataArray)                          \
   V(EphemeronHashTable)                         \
   V(ExternalOneByteString)                      \
   V(ExternalString)                             \
@@ -217,7 +216,6 @@ namespace internal {
   V(JSWrappedFunction)                          \
   V(LoadHandler)                                \
   V(Map)                                        \
-  V(MegaDomHandler)                             \
   V(Module)                                     \
   V(Microtask)                                  \
   V(Name)                                       \

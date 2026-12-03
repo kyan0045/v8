@@ -297,6 +297,18 @@ bool CodeAssembler::IsWord64CtzSupported() const {
   return raw_assembler()->machine()->Word64Ctz().IsSupported();
 }
 
+bool CodeAssembler::IsWord32SelectSupported() const {
+  return raw_assembler()->machine()->Word32Select().IsSupported();
+}
+
+bool CodeAssembler::IsWord64SelectSupported() const {
+  return raw_assembler()->machine()->Word64Select().IsSupported();
+}
+
+bool CodeAssembler::IsWordSelectSupported() const {
+  return Is64() ? IsWord64SelectSupported() : IsWord32SelectSupported();
+}
+
 TNode<Int32T> CodeAssembler::UniqueInt32Constant(int32_t value) {
   return UncheckedCast<Int32T>(jsgraph()->UniqueInt32Constant(value));
 }
@@ -520,6 +532,21 @@ TNode<Context> CodeAssembler::GetJSContextParameter() {
       static_cast<int>(call_descriptor->JSParameterCount())));
 }
 
+#ifdef V8_JS_LINKAGE_INCLUDES_DISPATCH_HANDLE
+TNode<JSDispatchHandleT> CodeAssembler::GetJSDispatchHandleParameter() {
+  auto call_descriptor = raw_assembler()->call_descriptor();
+  DCHECK(call_descriptor->IsJSFunctionCall());
+  // In JS call descriptors, implicit register parameters (new.target, argc,
+  // dispatch_handle, context) are indexed immediately after the formal JS stack
+  // parameters (0 .. JSParameterCount() - 1).
+  return UncheckedParameter<JSDispatchHandleT>(
+      Linkage::GetJSCallDispatchHandleParamIndex(
+          static_cast<int>(call_descriptor->JSParameterCount())));
+}
+#endif
+
+bool CodeAssembler::IsAtStart() const { return raw_assembler()->IsAtStart(); }
+
 bool CodeAssembler::HasDynamicJSParameterCount() {
   return raw_assembler()->dynamic_js_parameter_count() != nullptr;
 }
@@ -531,14 +558,12 @@ TNode<Uint16T> CodeAssembler::DynamicJSParameterCount() {
 
 void CodeAssembler::SetDynamicJSParameterCount(TNode<Uint16T> parameter_count) {
   DCHECK(!HasDynamicJSParameterCount());
-  // For code to support a dynamic parameter count, it's static parameter count
-  // must currently be zero, i.e. varargs. Otherwise we'd also need to ensure
-  // that the dynamic parameter count is not smaller than the static one.
-  //
-  // TODO(saelo): it would probably be a bit nicer if we could assert here that
-  // IsJSFunctionCall() is true and then use the JSParameterCount() of the
-  // descriptor instead, but that doesn't work because not all users of this
-  // feature are TFJ builtins (some are TFC builtins).
+  DCHECK(IsJSFunctionCall());
+  // For code to support a dynamic parameter count, its static parameter count
+  // must currently be zero (kDontAdaptArgumentsSentinel), i.e. varargs.
+  // Otherwise we'd also need to ensure that the dynamic parameter count is not
+  // smaller than the static one.
+  DCHECK_EQ(raw_assembler()->call_descriptor()->JSParameterCount(), 0);
   DCHECK_EQ(raw_assembler()->call_descriptor()->ParameterSlotCount(), 0);
   raw_assembler()->set_dynamic_js_parameter_count(parameter_count);
 }
@@ -792,6 +817,36 @@ TNode<Word32T> CodeAssembler::Word32Shr(TNode<Word32T> value, int shift) {
 
 TNode<Word32T> CodeAssembler::Word32Sar(TNode<Word32T> value, int shift) {
   return (shift != 0) ? Word32Sar(value, Int32Constant(shift)) : value;
+}
+
+TNode<Word32T> CodeAssembler::Word32Select(TNode<BoolT> condition,
+                                           TNode<Word32T> true_value,
+                                           TNode<Word32T> false_value) {
+  DCHECK(IsWord32SelectSupported());
+  return UncheckedCast<Word32T>(
+      raw_assembler()->Word32Select(condition, true_value, false_value));
+}
+
+TNode<Word64T> CodeAssembler::Word64Select(TNode<BoolT> condition,
+                                           TNode<Word64T> true_value,
+                                           TNode<Word64T> false_value) {
+  DCHECK(IsWord64SelectSupported());
+  return UncheckedCast<Word64T>(
+      raw_assembler()->Word64Select(condition, true_value, false_value));
+}
+
+TNode<WordT> CodeAssembler::WordSelect(TNode<BoolT> condition,
+                                       TNode<WordT> true_value,
+                                       TNode<WordT> false_value) {
+  if (Is64()) {
+    return ReinterpretCast<WordT>(
+        Word64Select(condition, ReinterpretCast<Word64T>(true_value),
+                     ReinterpretCast<Word64T>(false_value)));
+  } else {
+    return ReinterpretCast<WordT>(
+        Word32Select(condition, ReinterpretCast<Word32T>(true_value),
+                     ReinterpretCast<Word32T>(false_value)));
+  }
 }
 
 #define CODE_ASSEMBLER_COMPARE(Name, ArgT, VarT, ToConstant, op)          \

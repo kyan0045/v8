@@ -120,7 +120,9 @@ def _CommonChecks(input_api, output_api):
       'skills/cl-priority-prefix/scripts',
       'skills/clusterfuzz/scripts',
       'skills/doc-invalidation-checker/scripts',
-      'skills/v8-deterministic-security-triage/scripts',
+      'skills/fuzzing-cls-with-redline/scripts',
+      'skills/minimize-reproducer/scripts',
+      'skills/v8-security-triaging/scripts',
   ):
     tests.extend(
         input_api.canned_checks.GetUnitTestsInDirectory(

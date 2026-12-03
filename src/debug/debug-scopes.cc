@@ -4,7 +4,6 @@
 
 #include "src/debug/debug-scopes.h"
 
-#include <algorithm>
 #include <optional>
 
 #include "src/ast/modules.h"
@@ -15,6 +14,7 @@
 #include "src/objects/js-generator-inl.h"
 #include "src/objects/source-text-module.h"
 #include "src/objects/string-set.h"
+#include "src/sandbox/check.h"
 #include "src/utils/ostreams.h"
 
 namespace v8 {
@@ -762,7 +762,7 @@ int ScopeIterator::GetSourcePosition() const {
     DCHECK(!generator_.is_null());
     SharedFunctionInfo::EnsureSourcePositionsAvailable(
         isolate_, direct_handle(generator_->function()->shared(), isolate_));
-    return generator_->source_position();
+    return generator_->source_position(isolate_);
   }
 }
 
@@ -857,11 +857,21 @@ bool ScopeIterator::VisitLocals(const Visitor& visitor, Mode mode,
     // around "this", since the current way is rather hacky when the
     // receiver is context-allocated.
     auto [this_alloc, this_index] = current_scope().receiver_info();
-    Handle<Object> receiver =
-        this_alloc == VariableAllocationInfo::CONTEXT
-            ? handle(context_->GetNoCell(this_index), isolate_)
-        : frame_inspector_ == nullptr ? handle(generator_->receiver(), isolate_)
-                                      : frame_inspector_->GetReceiver();
+    Handle<Object> receiver;
+    if (this_alloc == VariableAllocationInfo::CONTEXT) {
+      if (HasContext()) {
+        CHECK_LT(static_cast<unsigned>(this_index),
+                 static_cast<unsigned>(context_->length()));
+        receiver = indirect_handle(Context::Get(context_, this_index, isolate_),
+                                   isolate_);
+      } else {
+        receiver = isolate_->factory()->optimized_out();
+      }
+    } else {
+      receiver = frame_inspector_ == nullptr
+                     ? handle(generator_->receiver(), isolate_)
+                     : frame_inspector_->GetReceiver();
+    }
     if (visitor(isolate_->factory()->this_string(), receiver, scope_type)) {
       return true;
     }
@@ -931,13 +941,6 @@ bool ScopeIterator::VisitLocals(const Visitor& visitor, Mode mode,
         } else if (var.is_receiver) {
           value = frame_inspector_->GetReceiver();
         } else {
-          JavaScriptFrame* frame = GetFrame();
-          if (frame->is_unoptimized()) {
-            CHECK_GE(index, 0);
-            CHECK_LT(static_cast<uint32_t>(index),
-                     std::max(frame->GetActualArgumentCount(),
-                              frame->ComputeParametersCount()));
-          }
           value = frame_inspector_->GetParameter(index);
         }
         break;
@@ -964,11 +967,6 @@ bool ScopeIterator::VisitLocals(const Visitor& visitor, Mode mode,
             value = isolate_->factory()->tdz_hole_value();
           }
         } else {
-          JavaScriptFrame* frame = GetFrame();
-          if (frame->is_unoptimized()) {
-            CHECK_GE(index, 0);
-            CHECK_LT(index, frame->ComputeExpressionsCount());
-          }
           value = frame_inspector_->GetExpression(index);
           if (IsStaleRegister(*value)) {
             value = isolate_->factory()->optimized_out();
@@ -1074,10 +1072,6 @@ void ScopeIterator::VisitLocalScope(const Visitor& visitor, Mode mode,
         JavaScriptFrame* frame = GetFrame();
         if (!arguments_optimized_out &&
             args_alloc == VariableAllocationInfo::STACK) {
-          if (frame->is_unoptimized()) {
-            CHECK_GE(args_index, 0);
-            CHECK_LT(args_index, frame->ComputeExpressionsCount());
-          }
           Tagged<Object> arguments_value =
               *frame_inspector_->GetExpression(args_index);
           arguments_optimized_out = IsOptimizedOut(arguments_value) ||
@@ -1086,7 +1080,7 @@ void ScopeIterator::VisitLocalScope(const Visitor& visitor, Mode mode,
 
         if (arguments_optimized_out) {
           Handle<JSObject> arguments = Accessors::FunctionGetArguments(
-              frame, frame_inspector_->inlined_frame_index());
+              frame, frame_inspector_->inlined_jsframe_index());
           if (visitor(isolate_->factory()->arguments_string(), arguments,
                       scope_type)) {
             return;
@@ -1161,6 +1155,7 @@ bool ScopeIterator::SetLocalVariableValue(DirectHandle<String> variable_name,
             JavaScriptFrame* frame = GetFrame();
             if (!frame->is_unoptimized()) return false;
 
+            SBXCHECK_GE(index, 0);
             frame->SetParameterValue(index, *new_value);
           }
           return true;
@@ -1220,8 +1215,16 @@ bool ScopeIterator::SetLocalVariableValue(DirectHandle<String> variable_name,
             JavaScriptFrame* frame = GetFrame();
             if (!frame->is_unoptimized()) return false;
 
-            CHECK_GE(index, 0);
-            CHECK_LT(index, frame->ComputeExpressionsCount());
+            UnoptimizedJSFrame* unoptimized_frame =
+                UnoptimizedJSFrame::cast(frame);
+            // Bound by the BytecodeArray's trusted register_count() in addition
+            // to ComputeExpressionsCount(), because ComputeExpressionsCount()
+            // spans down to sp() and includes alignment padding and outgoing
+            // call/API frame slots.
+            SBXCHECK_GE(index, 0);
+            SBXCHECK_LT(
+                index, unoptimized_frame->GetBytecodeArray()->register_count());
+            SBXCHECK_LT(index, unoptimized_frame->ComputeExpressionsCount());
             DirectHandle<Object> current_val =
                 frame_inspector_->GetExpression(index);
             if (IsOptimizedOut(*current_val) || IsStaleRegister(*current_val)) {
@@ -1232,7 +1235,7 @@ bool ScopeIterator::SetLocalVariableValue(DirectHandle<String> variable_name,
             if (IsTheHole(*current_val) || IsTdzHole(*current_val)) {
               return false;
             }
-            frame->SetExpression(index, *new_value);
+            unoptimized_frame->SetExpression(index, *new_value);
           }
           return true;
 
@@ -1242,14 +1245,20 @@ bool ScopeIterator::SetLocalVariableValue(DirectHandle<String> variable_name,
           // don't match (https://crbug.com/753338).
           // Skip the write if the context's ScopeInfo doesn't know anything
           // about this variable.
-          if (context_->scope_info()->ContextSlotIndex(*variable_name) !=
-              index) {
+          VariableLookupResult lookup_result;
+          if (context_->scope_info()->ContextSlotIndex(
+                  *variable_name, &lookup_result) != index) {
             return false;
           }
           CHECK_LT(static_cast<unsigned>(index),
                    static_cast<unsigned>(context_->length()));
           if (context_->IsElementTdzHole(index)) return false;
           Context::Set(context_, index, new_value, isolate_);
+          if (lookup_result.maybe_assigned_flag == kNotAssigned) {
+            // Mutating a kNotAssigned context slot via the debugger invalidates
+            // compiler assumptions that kNotAssigned slots are immutable.
+            isolate_->MarkContextSlotNotAssignedIsUnreliable();
+          }
           return true;
         }
 
@@ -1286,12 +1295,19 @@ bool ScopeIterator::SetContextExtensionValue(DirectHandle<String> variable_name,
 
 bool ScopeIterator::SetContextVariableValue(DirectHandle<String> variable_name,
                                             DirectHandle<Object> new_value) {
-  int slot_index = context_->scope_info()->ContextSlotIndex(*variable_name);
+  VariableLookupResult lookup_result;
+  int slot_index =
+      context_->scope_info()->ContextSlotIndex(*variable_name, &lookup_result);
   if (slot_index < 0) return false;
   CHECK_LT(static_cast<unsigned>(slot_index),
            static_cast<unsigned>(context_->length()));
   if (context_->IsElementTdzHole(slot_index)) return false;
   Context::Set(context_, slot_index, new_value, isolate_);
+  if (lookup_result.maybe_assigned_flag == kNotAssigned) {
+    // Mutating a kNotAssigned context slot via the debugger invalidates
+    // compiler assumptions that kNotAssigned slots are immutable.
+    isolate_->MarkContextSlotNotAssignedIsUnreliable();
+  }
   return true;
 }
 
@@ -1332,6 +1348,11 @@ bool ScopeIterator::SetScriptVariableValue(DirectHandle<String> variable_name,
       return false;
     }
     Context::Set(script_context, lookup_result.slot_index, new_value, isolate_);
+    if (lookup_result.maybe_assigned_flag == kNotAssigned) {
+      // Mutating a kNotAssigned context slot via the debugger invalidates
+      // compiler assumptions that kNotAssigned slots are immutable.
+      isolate_->MarkContextSlotNotAssignedIsUnreliable();
+    }
     return true;
   }
 

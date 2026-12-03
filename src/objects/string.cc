@@ -138,7 +138,6 @@ void String::MakeThin(IsolateT* isolate,
   DCHECK_IMPLIES(initial_shape.IsShared(), isolate->has_active_deserializer());
 
   bool may_contain_recorded_slots = initial_shape.IsIndirect();
-#if !V8_ENABLE_STICKY_MARK_BITS_BOOL
   // Recorded slots never live on young-generation pages, so for a young string
   // there is nothing to remove. Checking that here lets
   // Heap::NotifyObjectSizeChange() skip its call to
@@ -149,7 +148,6 @@ void String::MakeThin(IsolateT* isolate,
       HeapLayout::InYoungGeneration(Tagged(this))) {
     may_contain_recorded_slots = false;
   }
-#endif
   int old_size = SizeFromMap(initial_map);
   ReadOnlyRoots roots(isolate);
   Tagged<Map> target_map = internalized->IsOneByteRepresentation()
@@ -177,7 +175,7 @@ void String::MakeThin(IsolateT* isolate,
   DCHECK_GE(old_size, sizeof(ThinString));
   int size_delta = old_size - sizeof(ThinString);
   if (size_delta != 0) {
-    if (!HeapLayout::InAnyLargeSpace(thin)) {
+    if (!TrustedHeapLayout::InAnyLargeSpace(thin)) {
       isolate->heap()->NotifyObjectSizeChange(
           thin, old_size, sizeof(ThinString),
           may_contain_recorded_slots ? ClearRecordedSlots{true}
@@ -209,39 +207,25 @@ Tagged<Map> ComputeExternalStringMap(Isolate* isolate, Tagged<String> string,
                                      int size) {
   ReadOnlyRoots roots(isolate);
   StringShape shape(string);
+  DCHECK(!shape.IsShared());
   const bool is_internalized = shape.IsInternalized();
-  const bool is_shared = shape.IsShared();
   if constexpr (is_one_byte) {
     if (size < static_cast<int>(sizeof(ExternalString))) {
-      if (is_internalized) {
-        return roots.uncached_external_internalized_one_byte_string_map();
-      } else {
-        return is_shared ? roots.shared_uncached_external_one_byte_string_map()
-                         : roots.uncached_external_one_byte_string_map();
-      }
+      return is_internalized
+                 ? roots.uncached_external_internalized_one_byte_string_map()
+                 : roots.uncached_external_one_byte_string_map();
     } else {
-      if (is_internalized) {
-        return roots.external_internalized_one_byte_string_map();
-      } else {
-        return is_shared ? roots.shared_external_one_byte_string_map()
-                         : roots.external_one_byte_string_map();
-      }
+      return is_internalized ? roots.external_internalized_one_byte_string_map()
+                             : roots.external_one_byte_string_map();
     }
   } else {
     if (size < static_cast<int>(sizeof(ExternalString))) {
-      if (is_internalized) {
-        return roots.uncached_external_internalized_two_byte_string_map();
-      } else {
-        return is_shared ? roots.shared_uncached_external_two_byte_string_map()
-                         : roots.uncached_external_two_byte_string_map();
-      }
+      return is_internalized
+                 ? roots.uncached_external_internalized_two_byte_string_map()
+                 : roots.uncached_external_two_byte_string_map();
     } else {
-      if (is_internalized) {
-        return roots.external_internalized_two_byte_string_map();
-      } else {
-        return is_shared ? roots.shared_external_two_byte_string_map()
-                         : roots.external_two_byte_string_map();
-      }
+      return is_internalized ? roots.external_internalized_two_byte_string_map()
+                             : roots.external_two_byte_string_map();
     }
   }
 }
@@ -326,7 +310,7 @@ bool String::MakeExternalWithWrapper(
         InvalidateExternalPointerSlots{false}, new_size);
   }
 
-  if (!HeapLayout::InAnyLargeSpace(this)) {
+  if (!TrustedHeapLayout::InAnyLargeSpace(isolate, this)) {
     isolate->heap()->NotifyObjectSizeChange(
         this, size, new_size,
         has_pointers ? ClearRecordedSlots{true} : ClearRecordedSlots{false});
@@ -411,7 +395,7 @@ bool String::MakeExternalWithWrapper(
   Tagged<Map> new_map =
       ComputeExternalStringMap<is_one_byte>(isolate, this, size);
 
-  if (!HeapLayout::InAnyLargeSpace(this)) {
+  if (!TrustedHeapLayout::InAnyLargeSpace(isolate, this)) {
     // Byte size of the external String object.
     int new_size = this->SizeFromMap(new_map);
 
@@ -1918,7 +1902,7 @@ uint32_t String::ComputeAndSetRawHash(
   // Check the hash code is there.
   DCHECK(HasHashCode());
   // Ensure that the hash value of 0 is never computed.
-  DCHECK_NE(HashBits::decode(raw_hash_field), 0);
+  DCHECK_NE(Hash::HashBits::decode(raw_hash_field), 0);
   return raw_hash_field;
 }
 
@@ -1991,7 +1975,7 @@ Handle<String> SeqString::Truncate(Isolate* isolate, Handle<SeqString> string,
 #endif
 
   Heap* heap = isolate->heap();
-  if (!HeapLayout::InAnyLargeSpace(*string)) {
+  if (!TrustedHeapLayout::InAnyLargeSpace(isolate, *string)) {
     // Sizes are pointer size aligned, so that we can use filler objects
     // that are a multiple of pointer size.
     // No slot invalidation needed since sequential strings hold no recorded
@@ -2122,14 +2106,10 @@ ExternalStringResourceWrapper* ExternalStringResourceWrapper::New(
   static_assert(sizeof(resource_) == sizeof(Address));
   DCHECK(AllowGarbageCollection::IsAllowed());
   return cppgc::MakeGarbageCollected<ExternalStringResourceWrapper>(
-      isolate->heap()->cpp_heap()->GetAllocationHandle());
+      isolate->heap()->v8_cpp_heap()->GetAllocationHandle());
 }
 
 ExternalStringResourceWrapper::~ExternalStringResourceWrapper() {
-  DisposeResource();
-}
-
-void ExternalStringResourceWrapper::DisposeResource() {
   v8::String::ExternalStringResourceBase* resource = ReleaseResource();
   if (!resource) return;
   // Null once the CppHeap is detached, e.g. in its final GC during the

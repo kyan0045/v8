@@ -391,7 +391,7 @@ FeedbackCellRef JSInliner::DetermineCallContext(Node* node,
 
     // The inlinee specializes to the context from the JSFunction object.
     *context_out =
-        jsgraph()->ConstantNoHole(function.context(broker()), broker());
+        jsgraph()->HeapConstantNoHole(function.context(broker()).object());
     return function.raw_feedback_cell(broker());
   }
 
@@ -457,6 +457,11 @@ JSInliner::WasmInlineResult JSInliner::TryWasmInlining(
   SourcePosition call_pos = source_positions_->GetSourcePosition(call_node);
   // Calculate hypothetical inlining id, so if we can't inline, we do not add
   // the wasm function to the list of inlined functions.
+  if (info_->HasReachedMaxInliningId()) {
+    TRACE("- not inlining: maximum inlining id has been reached");
+    info_->set_could_not_inline_all_candidates();
+    return {};
+  }
   int inlining_id = static_cast<int>(info_->inlined_functions().size());
   bool can_inline_body = compiler::TryWasmInlining(
       fct_index, native_module, inlining_id, jsgraph(), source_positions_);
@@ -755,12 +760,19 @@ Reduction JSInliner::ReduceJSCall(Node* node) {
           broker()->local_isolate_or_isolate())) {
     // This case is expected to be very rare, since we generate source
     // positions for all functions when debugging or profiling are turned
-    // on (see Isolate::NeedsDetailedOptimizedCodeLineInfo). Source
+    // on (see Isolate::NeedsSourcePositionTables). Source
     // positions should only be missing here if there is a race between 1)
     // enabling/disabling the debugger/profiler, and 2) this compile job.
     // In that case, we simply don't inline.
     TRACE("Not inlining " << *shared_info << " into " << outer_shared_info
                           << " because source positions are missing.");
+    return NoChange();
+  }
+
+  if (info_->HasReachedMaxInliningId()) {
+    TRACE("Not inlining " << *shared_info << " into " << outer_shared_info
+                          << " because maximum inlining id has been reached.");
+    info_->set_could_not_inline_all_candidates();
     return NoChange();
   }
 
@@ -940,8 +952,8 @@ Reduction JSInliner::ReduceJSCall(Node* node) {
           broker());
       Node* receiver = effect = graph()->NewNode(
           simplified()->ConvertReceiver(p.convert_mode()), call.receiver(),
-          jsgraph()->ConstantNoHole(broker()->target_native_context(),
-                                    broker()),
+          jsgraph()->HeapConstantNoHole(
+              broker()->target_native_context().object()),
           global_proxy, effect, start);
       NodeProperties::ReplaceValueInput(node, receiver,
                                         JSCallNode::ReceiverIndex());

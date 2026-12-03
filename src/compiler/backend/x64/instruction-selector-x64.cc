@@ -60,30 +60,6 @@ bool IsCompressed(InstructionSelector* selector, OpIndex node) {
   return false;
 }
 
-#ifdef DEBUG
-// {left_idx} and {right_idx} are assumed to be the inputs of a commutative
-// binop. This function checks that {left_idx} is not the only constant input of
-// this binop (since the graph should have been normalized before, putting
-// constants on the right input of binops when possible).
-bool LhsIsNotOnlyConstant(Graph* graph, OpIndex left_idx, OpIndex right_idx) {
-  const Operation& left = graph->Get(left_idx);
-  const Operation& right = graph->Get(right_idx);
-
-  if (right.Is<ConstantOp>()) {
-    // There is a constant on the right.
-    return true;
-  }
-  if (left.Is<ConstantOp>()) {
-    // Constant on the left but not on the right.
-    return false;
-  }
-
-  // Left is not a constant
-  return true;
-}
-
-#endif
-
 }  // namespace
 
 // TODO(dmercadier): consider taking a DisplacementMode as input so that we can
@@ -520,6 +496,11 @@ TryMatchBaseWithScaledIndexAndDisplacement64ForWordBinop(
   // Check (B + D)
   if (selector->MatchSignedIntegralConstant(right, &result.displacement)) {
     result.base = left;
+    return result;
+  }
+  if (is_commutative &&
+      selector->MatchSignedIntegralConstant(left, &result.displacement)) {
+    result.base = right;
     return result;
   }
 
@@ -2187,12 +2168,7 @@ void InstructionSelector::VisitSimd128ReverseBytes(OpIndex node) {
 }
 
 void InstructionSelector::VisitInt32Add(OpIndex node) {
-  X64OperandGenerator g(this);
-
-  std::optional<BaseWithScaledIndexAndDisplacementMatch> m;
-  const WordBinopOp& add = Cast<WordBinopOp>(node);
-  OpIndex left = add.left();
-  OpIndex right = add.right();
+  auto [left, right] = Inputs<WordBinopOp>(node);
   // No need to truncate the values before Int32Add.
   if (V<Word64> left64; MatchTruncateWord64ToWord32(left, &left64)) {
     left = left64;
@@ -2201,13 +2177,9 @@ void InstructionSelector::VisitInt32Add(OpIndex node) {
     right = right64;
   }
 
-  DCHECK(LhsIsNotOnlyConstant(this->turboshaft_graph(), left, right));
-
   // Try to match the Add to a leal pattern
-  m = TryMatchBaseWithScaledIndexAndDisplacement64ForWordBinop(this, left,
-                                                               right, true);
-
-  if (m.has_value()) {
+  if (auto m = TryMatchBaseWithScaledIndexAndDisplacement64ForWordBinop(
+          this, left, right, true)) {
     if (ValueFitsIntoImmediate(m->displacement)) {
       EmitLea(this, kX64Lea32, node, m->index, m->scale, m->base,
               m->displacement, m->displacement_mode);
@@ -3101,34 +3073,26 @@ void InstructionSelector::VisitTruncateInt64ToInt32(OpIndex node) {
   X64OperandGenerator g(this);
   const ChangeOp& op = Cast<ChangeOp>(node);
   OpIndex value = op.input();
-  bool can_cover = false;
-  if (const TaggedBitcastOp* value_op =
-          TryCast<Opmask::kBitcastTaggedToWordPtrForTagAndSmiBits>(value)) {
-    can_cover = CanCover(node, value) && CanCover(node, value_op->input());
-    value = value_op->input();
-  } else {
-    can_cover = CanCover(node, value);
-  }
-    if (can_cover) {
-      const Operation& value_op = Get(value);
-      if (const ShiftOp * shift;
-          (shift = value_op.TryCast<Opmask::kWord64ShiftRightArithmetic>()) ||
-          (shift = value_op.TryCast<Opmask::kWord64ShiftRightLogical>())) {
-        if (this->MatchIntegralWord32Constant(shift->right(), 32)) {
-          if (CanCover(value, shift->left()) &&
-              TryEmitLoadForLoadWord64AndShiftRight(this, value, kX64Movl)) {
-            // We just defined and emitted a 32-bit Load for {value} (the upper
-            // 32 bits only since it was getting shifted by 32 bits to the right
-            // afterwards); we now define {node} as a rename of {value} without
-            // needing to do a truncation.
-            return EmitIdentity(node);
-          }
-          Emit(kX64Shr, g.DefineSameAsFirst(node), g.UseRegister(shift->left()),
-               g.TempImmediate(32));
-          return;
+  if (CanCover(node, value)) {
+    const Operation& value_op = Get(value);
+    if (const ShiftOp* shift;
+        (shift = value_op.TryCast<Opmask::kWord64ShiftRightArithmetic>()) ||
+        (shift = value_op.TryCast<Opmask::kWord64ShiftRightLogical>())) {
+      if (this->MatchIntegralWord32Constant(shift->right(), 32)) {
+        if (CanCover(value, shift->left()) &&
+            TryEmitLoadForLoadWord64AndShiftRight(this, value, kX64Movl)) {
+          // We just defined and emitted a 32-bit Load for {value} (the upper
+          // 32 bits only since it was getting shifted by 32 bits to the right
+          // afterwards); we now define {node} as a rename of {value} without
+          // needing to do a truncation.
+          return EmitIdentity(node);
         }
+        Emit(kX64Shr, g.DefineSameAsFirst(node), g.UseRegister(shift->left()),
+             g.TempImmediate(32));
+        return;
       }
     }
+  }
   Emit(kX64Movl, g.DefineAsRegister(node), g.Use(value));
 }
 
@@ -3238,6 +3202,17 @@ void InstructionSelector::VisitFloat64Ieee754Unop(OpIndex node,
 
 void InstructionSelector::EmitMoveParamToFPR(OpIndex node, int index) {}
 
+void InstructionSelector::EmitDecompressTaggedParam(
+    OpIndex node, InstructionOperand temp_op) {
+  X64OperandGenerator g(this);
+  InstructionOperand result_op = g.DefineAsRegister(node);
+  InstructionCode opcode =
+      Cast<ParameterOp>(node).rep == RegisterRepresentation::Compressed()
+          ? kX64Movl
+          : kX64MovqDecompressTagged;
+  Emit(opcode, 1, &result_op, 1, &temp_op);
+}
+
 void InstructionSelector::EmitMoveFPRToParam(InstructionOperand* op,
                                              LinkageLocation location) {}
 
@@ -3336,7 +3311,20 @@ void InstructionSelector::EmitPrepareResults(
     OpIndex node) {
   X64OperandGenerator g(this);
   for (PushParameter output : *results) {
+#if V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
+    if (!output.location.IsCallerFrameSlot()) {
+      if (!output.op.IsInvalid()) {
+        DCHECK(output.node.valid());
+        InstructionOperand result_op = g.DefineAsRegister(output.node);
+        InstructionCode opcode =
+            output.needs_decompression ? kX64MovqDecompressTagged : kX64Movl;
+        Emit(opcode, 1, &result_op, 1, &output.op);
+      }
+      continue;
+    }
+#else
     if (!output.location.IsCallerFrameSlot()) continue;
+#endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
     // Skip any alignment holes in nodes.
     if (output.node.valid()) {
       DCHECK(!call_descriptor->IsCFunctionCall());
@@ -3347,10 +3335,24 @@ void InstructionSelector::EmitPrepareResults(
       } else if (output.location.GetType() == MachineType::Simd128()) {
         MarkAsSimd128(output.node);
       }
-      InstructionOperand result = g.DefineAsRegister(output.node);
       int offset = call_descriptor->GetOffsetToReturns();
       int reverse_slot = -output.location.GetLocation() - offset;
       InstructionOperand slot = g.UseImmediate(reverse_slot);
+#if V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
+      if (call_descriptor->IsAnyWasmFunctionCall() &&
+          output.location.GetType() == MachineType::AnyTagged() &&
+          IsReallyUsed(output.node)) {
+        InstructionOperand temp = g.TempRegister();
+        MarkAsRepresentation(MachineRepresentation::kTagged, temp);
+        Emit(kX64Peek, 1, &temp, 1, &slot);
+        InstructionOperand result = g.DefineAsRegister(output.node);
+        InstructionCode opcode =
+            output.needs_decompression ? kX64MovqDecompressTagged : kX64Movl;
+        Emit(opcode, 1, &result, 1, &temp);
+        continue;
+      }
+#endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
+      InstructionOperand result = g.DefineAsRegister(output.node);
       Emit(kX64Peek, 1, &result, 1, &slot);
     }
   }

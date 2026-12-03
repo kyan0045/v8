@@ -1956,11 +1956,13 @@ void MacroAssembler::Move(Register dst, Register src) {
 
 void MacroAssembler::MovePair(Register dst0, Register src0, Register dst1,
                               Register src1) {
-  DCHECK_NE(dst0, dst1);
-  if (dst0 != src1) {
+  DCHECK(!AreAliased(dst0, dst1));
+  DCHECK(AreSameSizeAndType(dst0, src0, dst1, src1));
+  DCHECK(dst0.Is64Bits());
+  if (!dst0.Aliases(src1)) {
     Mov(dst0, src0);
     Mov(dst1, src1);
-  } else if (dst1 != src0) {
+  } else if (!dst1.Aliases(src0)) {
     // Swap the order of the moves to resolve the overlap.
     Mov(dst1, src1);
     Mov(dst0, src0);
@@ -2731,6 +2733,8 @@ void MacroAssembler::StackOverflowCheck(Register num_args,
   B(le, stack_overflow);
 }
 
+// Must preserve x20: InvokeFunctionCode loads the code entry point into it
+// before calling this.
 void MacroAssembler::InvokePrologue(Register formal_parameter_count,
                                     Register actual_argument_count,
                                     InvokeType type) {
@@ -2921,19 +2925,28 @@ void MacroAssembler::InvokeFunctionCode(
     LoadRoot(x3, RootIndex::kUndefinedValue);
   }
 
-  Register scratch = x20;
-  if (argument_adaption_mode == ArgumentAdaptionMode::kAdapt) {
-    Register expected_parameter_count = x2;
-    LoadParameterCountFromJSDispatchTable(expected_parameter_count,
-                                          dispatch_handle, scratch);
-    InvokePrologue(expected_parameter_count, actual_parameter_count, type);
-  }
-
   // We call indirectly through the code field in the function to
   // allow recompilation to take effect without changing any of the
   // call sites.
-  LoadEntrypointFromJSDispatchTable(kJavaScriptCallCodeStartRegister,
-                                    dispatch_handle, scratch);
+  if (argument_adaption_mode == ArgumentAdaptionMode::kAdapt) {
+    // InvokePrologue clobbers x2 but preserves x20.
+    Register expected_parameter_count = x2;
+    Register entrypoint = x20;
+    LoadEntrypointAndParameterCountFromJSDispatchTable(
+        entrypoint, expected_parameter_count, dispatch_handle, x5);
+    InvokePrologue(expected_parameter_count, actual_parameter_count, type);
+    if (v8_flags.debug_code) {
+      Register reloaded_entrypoint = expected_parameter_count;
+      LoadEntrypointFromJSDispatchTable(reloaded_entrypoint, dispatch_handle,
+                                        x5);
+      Cmp(entrypoint, reloaded_entrypoint);
+      Check(eq, AbortReason::kWrongFunctionCodeStart);
+    }
+    Mov(kJavaScriptCallCodeStartRegister, entrypoint);
+  } else {
+    LoadEntrypointFromJSDispatchTable(kJavaScriptCallCodeStartRegister,
+                                      dispatch_handle, x20);
+  }
   Label done;
   switch (type) {
     case InvokeType::kCall:
@@ -3004,24 +3017,10 @@ void MacroAssembler::TryConvertDoubleToInt64(Register result,
   B(vc, done);
 }
 
-void MacroAssembler::TruncateDoubleToI(Isolate* isolate, Zone* zone,
-                                       Register result,
-                                       DoubleRegister double_input,
-                                       StubCallMode stub_mode,
-                                       LinkRegisterStatus lr_status) {
+void MacroAssembler::CallDoubleToI(Register result, DoubleRegister double_input,
+                                   StubCallMode stub_mode,
+                                   LinkRegisterStatus lr_status) {
   ASM_CODE_COMMENT(this);
-  if (CpuFeatures::IsSupported(JSCVT)) {
-    Fjcvtzs(result.W(), double_input);
-    return;
-  }
-
-  Label done;
-
-  // Try to convert the double to an int64. If successful, the bottom 32 bits
-  // contain our truncated int32 result.
-  TryConvertDoubleToInt64(result, double_input, &done);
-
-  // If we fell through then inline version didn't succeed - call stub instead.
   if (lr_status == kLRHasNotBeenSaved) {
     Push<MacroAssembler::kSignLR>(lr, double_input);
   } else {
@@ -3039,7 +3038,8 @@ void MacroAssembler::TruncateDoubleToI(Isolate* isolate, Zone* zone,
   } else {
     CallBuiltin(Builtin::kDoubleToI);
   }
-  Ldr(result, MemOperand(sp, 0));
+  // Loading the low word leaves the upper 32 bits of the result zero.
+  Ldr(result.W(), MemOperand(sp, 0));
 
   DCHECK_EQ(xzr.SizeInBytes(), double_input.SizeInBytes());
 
@@ -3049,10 +3049,6 @@ void MacroAssembler::TruncateDoubleToI(Isolate* isolate, Zone* zone,
   } else {
     Drop(2);
   }
-
-  Bind(&done);
-  // Keep our invariant that the upper 32 bits are zero.
-  Uxtw(result.W(), result.W());
 }
 
 void MacroAssembler::Float64Mod(VRegister out, VRegister left,
@@ -4366,19 +4362,21 @@ void MacroAssembler::CallVerifySkippedTrustedWriteBarrierStub(Register object,
 void MacroAssembler::MoveObjectAndSlot(Register dst_object, Register dst_slot,
                                        Register object, Operand offset) {
   ASM_CODE_COMMENT(this);
-  DCHECK_NE(dst_object, dst_slot);
+  DCHECK(!AreAliased(dst_object, dst_slot));
+  DCHECK(AreSameSizeAndType(dst_object, dst_slot, object));
+  DCHECK(object.Is64Bits());
   // If `offset` is a register, it cannot overlap with `object`.
   DCHECK_IMPLIES(!offset.IsImmediate(), !offset.reg().Aliases(object));
 
   // If the slot register does not overlap with the object register, we can
   // overwrite it.
-  if (dst_slot != object) {
+  if (!dst_slot.Aliases(object)) {
     Add(dst_slot, object, offset);
     Mov(dst_object, object);
     return;
   }
 
-  DCHECK_EQ(dst_slot, object);
+  DCHECK(dst_slot.Aliases(object));
 
   // If the destination object register does not overlap with the offset
   // register, we can overwrite it.

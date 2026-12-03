@@ -1172,7 +1172,7 @@ own<Frame> Trap::origin() const {
 
   i::DirectHandle<i::FixedArray> frames =
       isolate->GetSimpleStackTrace(impl(this)->v8_object());
-  if (frames->ulength().value() == 0) {
+  if (frames->length().value() == 0) {
     return own<Frame>();
   }
   return CreateFrameFromInternal(frames, 0, isolate, impl(this)->store());
@@ -1186,7 +1186,7 @@ ownvec<Frame> Trap::trace() const {
 
   i::DirectHandle<i::FixedArray> frames =
       isolate->GetSimpleStackTrace(impl(this)->v8_object());
-  uint32_t num_frames = frames->ulength().value();
+  const uint32_t num_frames = frames->length().value();
   // {num_frames} can be 0; the code below can handle that case.
   ownvec<Frame> result = ownvec<Frame>::make_uninitialized(num_frames);
   for (uint32_t i = 0; i < num_frames; i++) {
@@ -1612,9 +1612,6 @@ auto make_func(Store* store_abs, std::shared_ptr<FuncData> data) -> own<Func> {
   i::DirectHandle<i::WasmCapiFunction> function = i::WasmCapiFunction::New(
       isolate, reinterpret_cast<i::Address>(&FuncData::v8_callback),
       embedder_data, sig);
-  i::TrustedCast<i::WasmImportData>(
-      function->shared()->wasm_capi_function_data()->internal()->implicit_arg())
-      ->set_callable(*function);
   auto func = implement<Func>::type::make(store, function);
   return func;
 }

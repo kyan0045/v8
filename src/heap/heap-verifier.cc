@@ -151,10 +151,8 @@ void VerifyPointersVisitor::VerifyHeapObjectImpl(
   CHECK(IsValidHeapObject(heap_, heap_object));
   if (IsInaccessible(heap_object)) return;
   CHECK(IsMap(heap_object->map()));
-  // Heap::InToPage() is not available with sticky mark-bits.
-  CHECK_IMPLIES(
-      !v8_flags.sticky_mark_bits && HeapLayout::InYoungGeneration(heap_object),
-      Heap::InToPage(heap_object));
+  CHECK_IMPLIES(HeapLayout::InYoungGeneration(heap_object),
+                Heap::InToPage(heap_object));
 }
 
 void VerifyPointersVisitor::VerifyCodeObjectImpl(
@@ -277,8 +275,12 @@ class VerifySharedHeapObjectVisitor : public VerifyPointersVisitor {
 
 class HeapVerification final : public SpaceVerificationVisitor {
  public:
-  explicit HeapVerification(Heap* heap)
-      : heap_(heap), isolate_(heap->isolate()), cage_base_(isolate_) {}
+  explicit HeapVerification(
+      Heap* heap, HeapVerifier::Mode mode = HeapVerifier::Mode::kDefault)
+      : heap_(heap),
+        isolate_(heap->isolate()),
+        cage_base_(isolate_),
+        mode_(mode) {}
 
   void Verify();
   void VerifyReadOnlyHeap();
@@ -332,6 +334,7 @@ class HeapVerification final : public SpaceVerificationVisitor {
   Heap* const heap_;
   Isolate* const isolate_;
   const PtrComprCageBase cage_base_;
+  const HeapVerifier::Mode mode_;
   std::optional<AllocationSpace> current_space_identity_;
   std::optional<const BasePage*> current_chunk_;
   absl::flat_hash_set<Tagged<HeapObject>, Object::Hasher, Object::KeyEqualSafe>
@@ -390,7 +393,7 @@ void HeapVerification::Verify() {
 #if V8_ENABLE_WEBASSEMBLY
   // wasm_canonical_rtts holds weak references to maps or (strong) undefined.
   Tagged<WeakFixedArray> canonical_rtts = heap()->wasm_canonical_rtts();
-  const uint32_t canonical_rtts_len = canonical_rtts->ulength().value();
+  const uint32_t canonical_rtts_len = canonical_rtts->length().value();
   for (uint32_t i = 0, e = canonical_rtts_len; i < e; ++i) {
     Tagged<MaybeObject> maybe_rtt = canonical_rtts->get(i);
     if (maybe_rtt.IsCleared()) continue;
@@ -408,6 +411,10 @@ void HeapVerification::Verify() {
 
   VerifySmisVisitor smis_visitor;
   heap()->IterateSmiRoots(&smis_visitor);
+
+  if (mode_ == HeapVerifier::Mode::kAfterFullGC) {
+    CHECK(heap_->old_to_new_pages_.empty());
+  }
 
   VerifySpace(new_space());
 
@@ -473,9 +480,7 @@ void HeapVerification::VerifyPage(const BasePage* chunk_metadata) {
   const MemoryChunk* chunk = chunk_metadata->Chunk();
 
   CHECK(!current_chunk_.has_value());
-#ifndef V8_ENABLE_STICKY_MARK_BITS_BOOL
   CHECK(!chunk->IsFromPage());
-#endif
   CHECK(!chunk_metadata->will_be_promoted());
   CHECK(!chunk_metadata->is_quarantined());
   CHECK_EQ(chunk_metadata->is_evacuation_candidate(),
@@ -485,6 +490,14 @@ void HeapVerification::VerifyPage(const BasePage* chunk_metadata) {
   } else {
     CHECK_EQ(chunk_metadata->heap(), heap());
     CHECK_EQ(chunk_metadata->owner()->identity(), current_space_identity());
+    if (mode_ == HeapVerifier::Mode::kAfterFullGC) {
+      const MutablePage* mutable_page =
+          SbxCast<const MutablePage>(chunk_metadata);
+      CHECK(!mutable_page->is_in_old_to_new_pages());
+      CHECK_NULL(mutable_page->slot_set<OLD_TO_NEW>());
+      CHECK_NULL(mutable_page->typed_slot_set<OLD_TO_NEW>());
+      CHECK_NULL(mutable_page->slot_set<OLD_TO_NEW_BACKGROUND>());
+    }
   }
   current_chunk_ = chunk_metadata;
 }
@@ -697,10 +710,9 @@ class OldToNewSlotVerifyingVisitor : public SlotVerifyingVisitor {
 
   bool ShouldHaveBeenRecorded(Tagged<HeapObject> host,
                               Tagged<MaybeObject> target) override {
-    // Heap::InToPage() is not available with sticky mark-bits.
-    CHECK_IMPLIES(!v8_flags.sticky_mark_bits && target.IsStrongOrWeak() &&
-                      HeapLayout::InYoungGeneration(target),
-                  Heap::InToPage(target));
+    CHECK_IMPLIES(
+        target.IsStrongOrWeak() && HeapLayout::InYoungGeneration(target),
+        Heap::InToPage(target));
     return target.IsStrongOrWeak() && HeapLayout::InYoungGeneration(target) &&
            !HeapLayout::InYoungGeneration(host);
   }
@@ -878,7 +890,7 @@ void HeapVerification::VerifyRememberedSetFor(Tagged<HeapObject> object) {
     CHECK_NULL(chunk->typed_slot_set<OLD_TO_NEW_BACKGROUND>());
   }
 
-  if (!v8_flags.sticky_mark_bits && HeapLayout::InYoungGeneration(object)) {
+  if (HeapLayout::InYoungGeneration(object)) {
     CHECK_NULL(chunk->slot_set<OLD_TO_NEW>());
     CHECK_NULL(chunk->typed_slot_set<OLD_TO_NEW>());
 
@@ -897,9 +909,9 @@ void HeapVerification::VerifyRememberedSetFor(Tagged<HeapObject> object) {
 }
 
 // static
-void HeapVerifier::VerifyHeap(Heap* heap) {
+void HeapVerifier::VerifyHeap(Heap* heap, Mode mode) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.gc"), "V8.HeapVerification");
-  HeapVerification verifier(heap);
+  HeapVerification verifier(heap, mode);
   verifier.Verify();
 }
 

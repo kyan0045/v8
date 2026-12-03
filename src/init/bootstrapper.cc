@@ -267,7 +267,6 @@ class Genesis {
 #if V8_ENABLE_WEBASSEMBLY
   void InitializeWasmJSPI();
 #endif
-  void InitializeGlobal_queueMicrotask();
 
   enum ArrayBufferKind { ARRAY_BUFFER, SHARED_ARRAY_BUFFER };
   DirectHandle<JSFunction> CreateArrayBuffer(DirectHandle<String> name,
@@ -364,7 +363,8 @@ DirectHandle<NativeContext> Bootstrapper::CreateEnvironment(
                     context_snapshot_index, embedder_fields_deserializer,
                     microtask_queue);
     env = genesis.result();
-    if (env.is_null() || !InstallExtensions(env, extensions)) {
+    if (env.is_null() ||
+        (extensions != nullptr && !InstallExtensions(env, extensions))) {
       return {};
     }
   }
@@ -3096,6 +3096,17 @@ void Genesis::InitializeGlobal(DirectHandle<JSGlobalObject> global_object,
     DCHECK(promise_fun->HasFastProperties());
   }
 
+  {  // -- queueMicrotask
+    // Allocate queueMicrotask on the native context without installing it on
+    // the global object, so embedders can expose it via
+    // v8::Intrinsic::kGlobalQueueMicrotask.
+    DirectHandle<String> name =
+        factory->InternalizeUtf8String("queueMicrotask");
+    DirectHandle<JSFunction> queue_microtask_fun = SimpleCreateFunction(
+        isolate_, name, Builtin::kGlobalQueueMicrotask, 1, kAdapt);
+    native_context()->set_global_queue_microtask_fun(*queue_microtask_fun);
+  }
+
   {  // -- R e g E x p
     // Builtin functions for RegExp.prototype.
     DirectHandle<JSFunction> regexp_fun = InstallFunction(
@@ -3354,13 +3365,6 @@ void Genesis::InitializeGlobal(DirectHandle<JSGlobalObject> global_object,
   InstallError(isolate_, global, factory->SuppressedError_string(),
                Context::SUPPRESSED_ERROR_FUNCTION_INDEX,
                Builtin::kSuppressedErrorConstructor, 3);
-
-  // Initialize the embedder data slot.
-  // TODO(ishell): microtask queue pointer will be moved from native context
-  // to the embedder data array so we don't need an empty embedder data array.
-  DirectHandle<EmbedderDataArray> embedder_data =
-      factory->NewEmbedderDataArray(V8_EMBEDDER_DATA_ARRAY_SIZE);
-  native_context()->set_embedder_data(*embedder_data);
 
   {  // -- g l o b a l T h i s
     DirectHandle<JSGlobalProxy> global_proxy(native_context()->global_proxy(),
@@ -5217,8 +5221,6 @@ void Genesis::InitializeExperimentalGlobal() {
 #undef IGNORE_FEATURE
   InitializeGlobal_regexp_linear_flag();
   InitializeGlobal_sharedarraybuffer();
-
-  InitializeGlobal_queueMicrotask();
 }
 
 namespace {
@@ -5615,6 +5617,7 @@ EMPTY_INITIALIZE_GLOBAL_FOR_FEATURE(js_import_text)
 EMPTY_INITIALIZE_GLOBAL_FOR_FEATURE(js_regexp_buffer_boundaries)
 EMPTY_INITIALIZE_GLOBAL_FOR_FEATURE(js_decorators)
 EMPTY_INITIALIZE_GLOBAL_FOR_FEATURE(js_import_bytes)
+EMPTY_INITIALIZE_GLOBAL_FOR_FEATURE(js_nonextensible_applies_to_private)
 
 #ifdef V8_INTL_SUPPORT
 EMPTY_INITIALIZE_GLOBAL_FOR_FEATURE(harmony_intl_best_fit_matcher)
@@ -5909,16 +5912,6 @@ void Genesis::InitializeGlobal_harmony_temporal() {
     JSObject::SetAccessor(date_prototype, name, accessor, DONT_ENUM).Check();
   }
 #endif  // V8_TEMPORAL_SUPPORT
-}
-
-void Genesis::InitializeGlobal_queueMicrotask() {
-  if (!v8_flags.enable_queue_microtask) return;
-
-  // Install Global.queueMicrotask
-  DirectHandle<JSGlobalObject> global_object(native_context()->global_object(),
-                                             isolate());
-  InstallFunctionWithBuiltinId(isolate(), global_object, "queueMicrotask",
-                               Builtin::kGlobalQueueMicrotask, 1, kAdapt);
 }
 
 DirectHandle<JSFunction> Genesis::CreateArrayBuffer(

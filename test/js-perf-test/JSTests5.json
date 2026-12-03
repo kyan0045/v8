@@ -251,6 +251,7 @@
       "main": "run.js",
       "resources": ["forof.js"],
       "flags": ["--for_of_optimization", "--maglev", "--no-turbofan"],
+      "archs": ["arm", "arm64", "riscv64", "x64"],
       "results_regexp": "^%s\\-Iterators\\(Score\\): (.+)$",
       "tests": [
         {"name": "ForOf"}
@@ -336,9 +337,11 @@
         {"name": "DataViewTest-DataView-BigEndian"},
         {"name": "DataViewTest-DataView-LittleEndian"},
         {"name": "DataViewTest-DataView-Floats"},
+        {"name": "DataViewTest-DataView-Float16"},
         {"name": "DataViewTest-TypedArray-BigEndian"},
         {"name": "DataViewTest-TypedArray-LittleEndian"},
-        {"name": "DataViewTest-TypedArray-Floats"}
+        {"name": "DataViewTest-TypedArray-Floats"},
+        {"name": "DataViewTest-TypedArray-Float16"}
       ]
     },
     {

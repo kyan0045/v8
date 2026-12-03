@@ -52,19 +52,6 @@ namespace maglev {
 
 namespace {
 
-template <typename RegisterT>
-struct RegisterTHelper;
-template <>
-struct RegisterTHelper<Register> {
-  static constexpr RegList kAllocatableRegisters =
-      MaglevAssembler::GetAllocatableRegisters();
-};
-template <>
-struct RegisterTHelper<DoubleRegister> {
-  static constexpr DoubleRegList kAllocatableRegisters =
-      MaglevAssembler::GetAllocatableDoubleRegisters();
-};
-
 enum NeedsDecompression { kDoesNotNeedDecompression, kNeedsDecompression };
 
 // The ParallelMoveResolver is used to resolve multiple moves between registers
@@ -102,7 +89,7 @@ enum NeedsDecompression { kDoesNotNeedDecompression, kNeedsDecompression };
 template <typename RegisterT, bool DecompressIfNeeded>
 class ParallelMoveResolver {
   static constexpr auto kAllocatableRegistersT =
-      RegisterTHelper<RegisterT>::kAllocatableRegisters;
+      AllocatableRegisters<RegisterT>::kRegisters;
   static_assert(!DecompressIfNeeded || std::is_same_v<Register, RegisterT>);
   static_assert(!DecompressIfNeeded || COMPRESS_POINTERS_BOOL);
 
@@ -1603,8 +1590,10 @@ class MaglevFrameTranslationBuilder {
       int fields = object->slot_count();
 #if TAGGED_SIZE_8_BYTES
       // To keep the deoptimization data in sync with TF (which represents
-      // length and padding in a single Uint64), we skip the padding.
-      if (object_type == vobj::ObjectType::kFixedArray) {
+      // length/dispatch_handle and padding in a single 8-byte slot), we skip
+      // the padding.
+      if (object_type == vobj::ObjectType::kFixedArray ||
+          object_type == vobj::ObjectType::kJSFunction) {
         fields--;
       }
 #endif  // TAGGED_SIZE_8_BYTES
@@ -1620,7 +1609,7 @@ class MaglevFrameTranslationBuilder {
 
   void BuildDeoptFrameSingleValue(const ValueNode* value,
                                   const InputLocation*& input_location) {
-    value = value->UnwrapIdentities();
+    value = value->UnwrapAliases();
     DCHECK(!value->Is<VirtualObject>());
     if (const InlinedAllocation* alloc = value->TryCast<InlinedAllocation>()) {
       if (alloc->HasBeenElided()) {
@@ -1764,6 +1753,27 @@ class MaglevFrameTranslationBuilder {
   std::vector<intptr_t> object_ids_;
 };
 
+#ifdef DEBUG
+void VerifyExceptionHandlersRegistered(const Graph* graph) {
+  auto check_node = [](const NodeBase* node) {
+    if (!node->properties().can_throw()) return;
+    const ExceptionHandlerInfo* info = node->exception_handler_info();
+    DCHECK(info->codegen_registered());
+    DCHECK_IMPLIES(info->HasExceptionHandler(),
+                   info->pc_offset() ==
+                       node->lazy_deopt_info()->deopting_call_return_pc());
+  };
+  for (const BasicBlock* block : *graph) {
+    DCHECK(!block->is_dead());
+    for (const Node* node : block->nodes()) {
+      if (node == nullptr) continue;
+      check_node(node);
+    }
+    check_node(block->control_node());
+  }
+}
+#endif
+
 }  // namespace
 
 MaglevCodeGenerator::MaglevCodeGenerator(
@@ -1840,6 +1850,9 @@ bool MaglevCodeGenerator::EmitCode() {
 
   processor.ProcessGraph(graph_);
   EmitDeferredCode();
+#ifdef DEBUG
+  VerifyExceptionHandlersRegistered(graph_);
+#endif
   bool deopts_emitted = EmitDeopts();
   protected_deopt_literals_.Clear();
   deopt_literals_.Clear();
@@ -1880,7 +1893,8 @@ void MaglevCodeGenerator::EmitDeferredCode() {
       deferred_code->Generate(masm());
       // Deferred code has to end in a jump, a deopt, a trap or an abort.
       DCHECK(!masm()->is_reachable());
-      __ Trap();
+      // Deferred code never falls through, so the trap only catches bugs.
+      if (v8_flags.debug_code) __ Trap();
     }
   }
 }
@@ -2155,12 +2169,13 @@ Handle<DeoptimizationData> MaglevCodeGenerator::GenerateDeoptimizationData(
   raw_data->SetLiteralArray(raw_literals);
   raw_data->SetInliningPositions(*inlining_positions);
 
-  auto info = code_gen_state_.compilation_info();
-  raw_data->SetOsrBytecodeOffset(
-      Smi::FromInt(info->toplevel_osr_offset().ToInt()));
   if (graph_->is_osr()) {
+    auto info = code_gen_state_.compilation_info();
+    raw_data->SetOsrBytecodeArray(
+        *info->toplevel_compilation_unit()->bytecode().object());
     raw_data->SetOsrPcOffset(Smi::FromInt(code_gen_state_.osr_entry()->pos()));
   } else {
+    raw_data->SetOsrBytecodeArray(Smi::zero());
     raw_data->SetOsrPcOffset(Smi::FromInt(-1));
   }
 

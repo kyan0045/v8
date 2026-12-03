@@ -77,7 +77,8 @@ void LargeObjectSpace::AdvanceAndInvokeAllocationObservers(Address soon_object,
 
   if (object_size >= allocation_counter_.NextBytes()) {
     // Ensure that there is a valid object
-    heap_->CreateFillerObjectAt(soon_object, static_cast<int>(object_size));
+    heap_->CreateFillerObjectAt(soon_object, static_cast<int>(object_size),
+                                GetExecutability(identity()));
 
     allocation_counter_.InvokeAllocationObservers(soon_object, object_size,
                                                   object_size);
@@ -125,8 +126,7 @@ AllocationResult OldLargeObjectSpace::AllocateRaw(LocalHeap* local_heap,
   LargePage* page = AllocateLargePage(object_size_in_bytes, executable, hint);
   if (page == nullptr) return AllocationResult::Failure();
   Tagged<HeapObject> object = page->GetObject();
-  if (v8_flags.sticky_mark_bits ||
-      heap()->incremental_marking()->black_allocation()) {
+  if (heap()->incremental_marking()->black_allocation()) {
     heap()->marking_state()->TryMarkAndAccountLiveBytes(object, object_size);
   }
   DCHECK_IMPLIES(heap()->incremental_marking()->black_allocation(),

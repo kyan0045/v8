@@ -537,13 +537,6 @@ class V8_EXPORT_PRIVATE AccessorAssembler : public CodeStubAssembler {
                           TNode<Object> vector, TNode<TaggedIndex> slot,
                           Label* miss, ExitPoint* exit_point);
 
-  void TryMegaDOMCase(TNode<Context> caller_context,
-                      TNode<Object> lookup_start_object,
-                      TNode<Map> lookup_start_object_map,
-                      TVariable<MaybeObject>* var_handler, TNode<Object> vector,
-                      TNode<TaggedIndex> slot, Label* miss,
-                      ExitPoint* exit_point);
-
   void TryEnumeratedKeyedLoad(const LoadICParameters* p,
                               TNode<Map> lookup_start_object_map,
                               ExitPoint* exit_point);
@@ -724,7 +717,11 @@ class V8_EXPORT_PRIVATE AccessorAssembler : public CodeStubAssembler {
   // including stub cache header.
   enum StubCacheTable : int;
 
-  TNode<IntPtrT> StubCachePrimaryOffset(TNode<Name> name, TNode<Map> map);
+  // {map} can also be a validity cell, see GenerateKeyedHasIC_Megamorphic.
+  TNode<IntPtrT> StubCachePrimaryOffset(TNode<Name> name,
+                                        TNode<HeapObject> map);
+  TNode<IntPtrT> StubCachePrimaryOffset(TNode<Name> name, TNode<HeapObject> map,
+                                        int table_bits);
   TNode<IntPtrT> StubCacheSecondaryOffset(TNode<Name> name, TNode<Map> map);
 
   void TryProbeStubCacheTable(StubCache* stub_cache, StubCacheTable table_id,

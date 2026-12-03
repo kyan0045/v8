@@ -281,8 +281,17 @@ class LineCountingStream : public std::ostream, private std::streambuf {
 
 MaglevPrintingVisitor::MaglevPrintingVisitor(std::ostream& os, Graph* graph,
                                              MaglevPhase phase)
+    : MaglevPrintingVisitor(os, nullptr, graph, phase) {}
+
+MaglevPrintingVisitor::MaglevPrintingVisitor(LineCountingStream& os,
+                                             Graph* graph, MaglevPhase phase)
+    : MaglevPrintingVisitor(os, &os, graph, phase) {}
+
+MaglevPrintingVisitor::MaglevPrintingVisitor(
+    std::ostream& os, LineCountingStream* counting_stream, Graph* graph,
+    MaglevPhase phase)
     : os_(os),
-      counting_stream_(static_cast<LineCountingStream*>(&os)),
+      counting_stream_(counting_stream),
       os_for_additional_info_(new MaglevPrintingVisitorOstream(os_, &targets_)),
       phase_(phase),
       is_maglev_(!graph->compilation_info()->is_turbolev()) {}
@@ -544,11 +553,12 @@ void PrintVirtualObject(std::ostream& os, const VirtualObject* vobj,
   bool is_first = true;
   vobj->ForEachSlot(
       [&](maglev::ValueNode* value_node, maglev::vobj::Field desc) -> bool {
-        value_node = value_node->UnwrapIdentities();
+        value_node = value_node->UnwrapAliases();
         switch (desc.type) {
           case maglev::vobj::FieldType::kTagged:
           case maglev::vobj::FieldType::kTrustedPointer:
           case maglev::vobj::FieldType::kInt32:
+          case maglev::vobj::FieldType::kUint32:
           case maglev::vobj::FieldType::kFloat64:
           case maglev::vobj::FieldType::kHoleyFloat64: {
             if (!is_first) os << ",";

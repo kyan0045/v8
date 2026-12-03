@@ -47,16 +47,8 @@ struct StaticReadOnlyRoot {
       kUncachedExternalInternalizedOneByteStringMap + 40;
   static constexpr Tagged_t kUncachedExternalOneByteStringMap =
       kUncachedExternalTwoByteStringMap + 40;
-  static constexpr Tagged_t kSharedUncachedExternalTwoByteStringMap =
-      kUncachedExternalOneByteStringMap + 40;
-  static constexpr Tagged_t kSharedUncachedExternalOneByteStringMap =
-      kSharedUncachedExternalTwoByteStringMap + 40;
-  static constexpr Tagged_t kSharedExternalTwoByteStringMap =
-      kSharedUncachedExternalOneByteStringMap + 40;
-  static constexpr Tagged_t kSharedExternalOneByteStringMap =
-      kSharedExternalTwoByteStringMap + 40;
   static constexpr Tagged_t kExternalTwoByteStringMap =
-      kSharedExternalOneByteStringMap + 40;
+      kUncachedExternalOneByteStringMap + 40;
   static constexpr Tagged_t kExternalOneByteStringMap =
       kExternalTwoByteStringMap + 40;
   static constexpr Tagged_t kConsTwoByteStringMap =
@@ -110,8 +102,7 @@ struct StaticReadOnlyRoot {
   static constexpr Tagged_t kForeignMap = kFeedbackVectorMap + 40;
   static constexpr Tagged_t kTrustedForeignMap = kForeignMap + 40;
   static constexpr Tagged_t kHashSeedWrapperMap = kTrustedForeignMap + 40;
-  static constexpr Tagged_t kMegaDomHandlerMap = kHashSeedWrapperMap + 40;
-  static constexpr Tagged_t kFixedDoubleArrayMap = kMegaDomHandlerMap + 40;
+  static constexpr Tagged_t kFixedDoubleArrayMap = kHashSeedWrapperMap + 40;
   static constexpr Tagged_t kFeedbackMetadataArrayMap =
       kFixedDoubleArrayMap + 40;
   static constexpr Tagged_t kByteArrayMap = kFeedbackMetadataArrayMap + 40;
@@ -161,8 +152,8 @@ struct StaticReadOnlyRoot {
   static constexpr Tagged_t kmegamorphic_symbol = kuninitialized_symbol + 16;
   static constexpr Tagged_t kelements_transition_symbol =
       kmegamorphic_symbol + 16;
-  static constexpr Tagged_t kmega_dom_symbol = kelements_transition_symbol + 16;
-  static constexpr Tagged_t kEmptyPropertyDictionary = kmega_dom_symbol + 16;
+  static constexpr Tagged_t kEmptyPropertyDictionary =
+      kelements_transition_symbol + 16;
   static constexpr Tagged_t kEmptyOrderedPropertyDictionary =
       kEmptyPropertyDictionary + 44;
   static constexpr Tagged_t kEmptyByteArray =
@@ -178,7 +169,6 @@ struct StaticReadOnlyRoot {
   static constexpr Tagged_t kMinusInfinityValue = kInfinityValue + 12;
   static constexpr Tagged_t kPromiseFulfillReactionJobTaskMap =
       kMinusInfinityValue + 12;
-  // -- End of values that fit in arm64 add/sub immediates --
   static constexpr Tagged_t kPromiseRejectReactionJobTaskMap =
       kPromiseFulfillReactionJobTaskMap + 40;
   static constexpr Tagged_t kAsyncResumeTaskMap =
@@ -187,6 +177,7 @@ struct StaticReadOnlyRoot {
   static constexpr Tagged_t kCallbackTaskMap = kCallableTaskMap + 40;
   static constexpr Tagged_t kPromiseResolveThenableJobTaskMap =
       kCallbackTaskMap + 40;
+  // -- End of values that fit in arm64 add/sub immediates --
   static constexpr Tagged_t kAccessCheckInfoMap =
       kPromiseResolveThenableJobTaskMap + 40;
   static constexpr Tagged_t kAccessorPairMap = kAccessCheckInfoMap + 40;
@@ -279,8 +270,7 @@ struct StaticReadOnlyRoot {
       kSimpleNameDictionaryMap + 40;
   static constexpr Tagged_t kDoubleStringCacheMap =
       kNameToIndexHashTableMap + 40;
-  static constexpr Tagged_t kEmbedderDataArrayMap = kDoubleStringCacheMap + 40;
-  static constexpr Tagged_t kEphemeronHashTableMap = kEmbedderDataArrayMap + 40;
+  static constexpr Tagged_t kEphemeronHashTableMap = kDoubleStringCacheMap + 40;
   static constexpr Tagged_t kScriptContextTableMap =
       kEphemeronHashTableMap + 40;
   static constexpr Tagged_t kSloppyArgumentsElementsMap =
@@ -301,8 +291,7 @@ struct StaticReadOnlyRoot {
       kWasmCapiFunctionDataMap + 40;
   static constexpr Tagged_t kWasmInternalFunctionMap =
       kWasmExportedFunctionDataMap + 40;
-  static constexpr Tagged_t kWasmFuncRefMap = kWasmInternalFunctionMap + 40;
-  static constexpr Tagged_t kWasmResumeDataMap = kWasmFuncRefMap + 40;
+  static constexpr Tagged_t kWasmResumeDataMap = kWasmInternalFunctionMap + 40;
   static constexpr Tagged_t kWasmSuspenderObjectMap = kWasmResumeDataMap + 40;
   static constexpr Tagged_t kWasmContinuationObjectMap =
       kWasmSuspenderObjectMap + 40;
@@ -1083,7 +1072,7 @@ struct StaticReadOnlyRoot {
   static constexpr Tagged_t kLastAllocatedRoot = 0x1b00f5;
 };
 
-static constexpr std::array<Tagged_t, 890> StaticReadOnlyRootsPointerTable = {
+static constexpr std::array<Tagged_t, 882> StaticReadOnlyRootsPointerTable = {
     StaticReadOnlyRoot::kUndefinedValue,
     StaticReadOnlyRoot::kTheHoleValue,
     StaticReadOnlyRoot::kNullValue,
@@ -1152,7 +1141,6 @@ static constexpr std::array<Tagged_t, 890> StaticReadOnlyRootsPointerTable = {
     StaticReadOnlyRoot::kGlobalDictionaryMap,
     StaticReadOnlyRoot::kInterceptorInfoMap,
     StaticReadOnlyRoot::kManyClosuresCellMap,
-    StaticReadOnlyRoot::kMegaDomHandlerMap,
     StaticReadOnlyRoot::kModuleInfoMap,
     StaticReadOnlyRoot::kNameDictionaryMap,
     StaticReadOnlyRoot::kNameToIndexHashTableMap,
@@ -1178,7 +1166,6 @@ static constexpr std::array<Tagged_t, 890> StaticReadOnlyRootsPointerTable = {
     StaticReadOnlyRoot::kSourceTextModuleMap,
     StaticReadOnlyRoot::kSwissNameDictionaryMap,
     StaticReadOnlyRoot::kSyntheticModuleMap,
-    StaticReadOnlyRoot::kWasmFuncRefMap,
     StaticReadOnlyRoot::kWasmNullMap,
     StaticReadOnlyRoot::kWasmResumeDataMap,
     StaticReadOnlyRoot::kWasmContinuationObjectMap,
@@ -1186,7 +1173,6 @@ static constexpr std::array<Tagged_t, 890> StaticReadOnlyRootsPointerTable = {
     StaticReadOnlyRoot::kWasmTypeInfoMap,
     StaticReadOnlyRoot::kWeakArrayListMap,
     StaticReadOnlyRoot::kEphemeronHashTableMap,
-    StaticReadOnlyRoot::kEmbedderDataArrayMap,
     StaticReadOnlyRoot::kWeakCellMap,
     StaticReadOnlyRoot::kUninitializedHeapNumberMap,
     StaticReadOnlyRoot::kAtomRegExpDataMap,
@@ -1234,10 +1220,6 @@ static constexpr std::array<Tagged_t, 890> StaticReadOnlyRootsPointerTable = {
     StaticReadOnlyRoot::kUncachedExternalOneByteStringMap,
     StaticReadOnlyRoot::kSharedSeqOneByteStringMap,
     StaticReadOnlyRoot::kSharedSeqTwoByteStringMap,
-    StaticReadOnlyRoot::kSharedExternalOneByteStringMap,
-    StaticReadOnlyRoot::kSharedExternalTwoByteStringMap,
-    StaticReadOnlyRoot::kSharedUncachedExternalOneByteStringMap,
-    StaticReadOnlyRoot::kSharedUncachedExternalTwoByteStringMap,
     StaticReadOnlyRoot::kUndefinedMap,
     StaticReadOnlyRoot::kNullMap,
     StaticReadOnlyRoot::kBooleanMap,
@@ -1875,7 +1857,6 @@ static constexpr std::array<Tagged_t, 890> StaticReadOnlyRootsPointerTable = {
     StaticReadOnlyRoot::kuninitialized_symbol,
     StaticReadOnlyRoot::kmegamorphic_symbol,
     StaticReadOnlyRoot::kelements_transition_symbol,
-    StaticReadOnlyRoot::kmega_dom_symbol,
     StaticReadOnlyRoot::karray_buffer_wasm_memory_symbol,
     StaticReadOnlyRoot::kcall_site_info_symbol,
     StaticReadOnlyRoot::kclass_fields_symbol,

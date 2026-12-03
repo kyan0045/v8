@@ -75,6 +75,20 @@ struct MaglevCallerDetails {
   bool is_small_function;
   float call_frequency;
   InliningTreeDebugInfo* parent_inlining_tree_debug_info;
+
+  void UnwrapArguments() {
+    for (ValueNode*& arg : arguments) {
+      arg = arg->Unwrap();
+    }
+  }
+
+  void CheckArgumentsAreUnwrapped() const {
+#ifdef DEBUG
+    for (ValueNode* arg : arguments) {
+      DCHECK(!arg->is_conversion() && !arg->Is<Identity>());
+    }
+#endif
+  }
 };
 
 struct MaglevCallSiteInfo {
@@ -976,6 +990,47 @@ class MaglevGraphBuilder {
       BuildKindSpecificFunc&& build_kind_specific,
       bool make_smi_fallthrough_to_object = false);
 
+  // Helpers for TryReduceArrayPrototypePush and
+  // BuildJSArrayBuiltinMapSwitchOnElementsKind.
+  struct MapTransition {
+    compiler::MapRef source;
+    compiler::MapRef target;
+  };
+  struct ArrayPushContext {
+    ValueNode* receiver;
+    ValueNode* elements_array;
+    ValueNode* elements_array_length;
+    ValueNode* old_array_length;
+    ValueNode* new_array_length;
+    ValueNode* last_index;
+    base::Vector<ValueNode* const> pretagged_args;
+  };
+
+  // Updates known PossibleMaps for a JSArray receiver (marking side-effect
+  // invalidation if any map is unstable), aborting as unreachable if the
+  // intersection is empty.
+  ReduceResult SetJSArrayPossibleMaps(ValueNode* receiver,
+                                      const PossibleMaps& maps,
+                                      bool any_map_is_unstable);
+  // Emits TransitionElementsKind for each transition, registers stable map
+  // dependencies, and updates |receiver|'s known maps.
+  ReduceResult EmitArrayPushSmiToObjectTransitions(
+      ValueNode* receiver, ValueNode* receiver_map,
+      base::Vector<const MapTransition> transitions);
+  // Prepares a Smi JSArray receiver to share the Object push path: transitions
+  // in place for non-Numbers (deopting on HeapNumbers), or falls back to
+  // BuildCheckSmi when |transitions| is empty.
+  ReduceResult BuildArrayPushCheckOrTransitionSmi(
+      MaglevSubGraphBuilder& sub_graph, ValueNode* receiver,
+      ValueNode* receiver_map, CallArguments& args,
+      base::Vector<ValueNode* const> pretagged_args,
+      base::Vector<const MapTransition> transitions);
+  // Implements Array.prototype.push for a single |kind|: converts |args|,
+  // grows backing store if needed, updates array length, and stores elements.
+  ReduceResult BuildArrayPushImpl(ElementsKind kind,
+                                  const ArrayPushContext& ctx,
+                                  CallArguments& args);
+
   template <typename CallNode, typename... Args>
   ReduceResult AddNewCallNode(const CallArguments& args, Args&&... extra_args);
 
@@ -1267,9 +1322,15 @@ class MaglevGraphBuilder {
   }
 
   ReduceResult BuildLoadMap(ValueNode* object);
+  ReduceResult BuildLoadEnumCache(ValueNode* map);
+  ReduceResult BuildLoadEnumCacheIndices(ValueNode* enum_cache,
+                                         ValueNode* cache_length);
 
   std::optional<ValueNode*> TryBuildLoadTaggedFieldFromAllocation(
       ValueNode* object, int offset);
+  // Returns {node} as an allocation of this graph that nothing else can have
+  // observed or modified yet, or nullptr.
+  InlinedAllocation* TryGetNonEscapingAllocation(ValueNode* node);
   V8_EXPORT_PRIVATE bool TryElideWriteBarrierForAllocation(ValueNode* object,
                                                            ValueNode* value);
   V8_EXPORT_PRIVATE VirtualObject* CreateJSObject(compiler::MapRef map);
@@ -1372,6 +1433,9 @@ class MaglevGraphBuilder {
   MaybeReduceResult TryBuildGetKeyedPropertyWithEnumeratedKey(
       ValueNode* object, const compiler::FeedbackSource& feedback_source,
       const compiler::ProcessedFeedback& processed_feedback);
+  const compiler::ProcessedFeedback& GetFeedbackForKeyedPropertyAccess(
+      const compiler::FeedbackSource& feedback_source,
+      compiler::AccessMode access_mode, ValueNode* key);
   ReduceResult BuildGetKeyedProperty(
       ValueNode* object, const compiler::FeedbackSource& feedback_source,
       const compiler::ProcessedFeedback& processed_feedback);
@@ -1411,6 +1475,8 @@ class MaglevGraphBuilder {
       ValueNode* receiver, ValueNode* lookup_start_object,
       compiler::NameRef name, compiler::PropertyAccessInfo const& access_info,
       compiler::AccessMode access_mode);
+  RootConstant* BuildPropertyTest(
+      compiler::PropertyAccessInfo const& access_info);
   MaybeReduceResult TryBuildPropertyAccess(
       ValueNode* receiver, ValueNode* lookup_start_object,
       compiler::NameRef name, compiler::PropertyAccessInfo const& access_info,
@@ -1474,6 +1540,8 @@ class MaglevGraphBuilder {
       ValueNode* object, ValueNode* index,
       base::Vector<const compiler::MapRef> maps, ElementsKind kind,
       KeyedAccessLoadMode load_mode);
+  ReduceResult BuildEnsureWritableFastElements(ValueNode* object,
+                                               ValueNode* elements);
   MaybeReduceResult TryBuildElementStoreOnJSArrayOrJSObject(
       ValueNode* object, ValueNode* index_object, ValueNode* value,
       base::Vector<const compiler::MapRef> maps, ElementsKind kind,
@@ -1572,6 +1640,9 @@ class MaglevGraphBuilder {
   bool CanAllocateSloppyArgumentElements();
   bool CanAllocateInlinedArgumentElements();
 
+  MaybeReduceResult TryBuildInlinedAllocatedClosure(
+      compiler::SharedFunctionInfoRef shared_function_info,
+      compiler::FeedbackCellRef feedback_cell);
   MaybeReduceResult TryBuildInlinedAllocatedContext(
       compiler::MapRef map, int context_length, compiler::ScopeInfoRef scope,
       ValueNode* extension = nullptr);
@@ -2042,6 +2113,12 @@ class MaglevGraphBuilder {
   bool is_resumable_function_ = false;
   // True if a resumable function may change its current context.
   bool resumable_context_may_change_ = true;
+  // True if suspends after the initial yield of a generator may skip storing
+  // parameters that are never assigned.
+  bool can_skip_unassigned_param_stores_ = false;
+  // True if non-async generators may skip saving and restoring the generator
+  // register across suspends and resumes.
+  bool can_skip_generator_register_ = false;
   void AnalyzeResumableFunction();
 
   // When set, inline only small functions.

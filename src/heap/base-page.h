@@ -369,7 +369,8 @@ class BasePage {
   friend class debug_helper_internal::ReadStringVisitor;
   // For AreaStartOffset(), FlagsOffset().
   friend class CodeStubAssembler;
-  friend class MacroAssembler;
+  // For FlagsOffset(), IsReadOnlyPageField.
+  friend class WriteBarrierCodeStubAssembler;
 };
 
 }  // namespace internal

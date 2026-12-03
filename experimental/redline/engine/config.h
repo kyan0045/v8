@@ -13,6 +13,7 @@
 
 #include "experimental/redline/core/selection.h"
 #include "experimental/redline/corpus/feature_weights.h"
+#include "experimental/redline/engine/d8_flags.h"
 #include "experimental/redline/engine/stages.h"
 #include "experimental/redline/exec/target_options.h"
 #include "experimental/redline/minimizer/minimizer.h"
@@ -54,8 +55,11 @@ struct FuzzConfig {
   std::string out_dir = "redline-out";
   std::vector<std::string> imports;  // .js files or directories
   std::string import_root;  // base for load("...") paths (default: cwd)
-  double duration_sec = 0;  // 0: until interrupted
-  uint64_t max_execs = 0;   // 0: unlimited
+  std::vector<std::string>
+      material_paths;        // unexecuted donor directories or files
+  int material_max = 20000;  // maximum programs in `MaterialBank`
+  double duration_sec = 0;   // 0: until interrupted
+  uint64_t max_execs = 0;    // 0: unlimited
   double stats_interval_sec = 30;
   bool component_stats = true;  // per-mutator/generator tables with the stats
   bool save_corpus = true;
@@ -72,6 +76,16 @@ struct FuzzConfig {
   // numConsecutiveMutations); the chain continues from the child only if
   // it ran successfully.
   int consecutive_mutations = 5;
+  // Coalesced commit: a mutation chain keeps one checked candidate pending.
+  // A later candidate of the chain can reach all the pending edges in each
+  // of its runs. Then it replaces the pending candidate, and one
+  // minimization keeps the edges of both (Worker::FuzzOne). The limits stop
+  // a merge: the merges into one pending commit, its edges and the nodes of
+  // the new candidate.
+  bool coalesce = true;
+  int max_coalesce_merges = 3;
+  int max_coalesce_edges = 2048;
+  int max_coalesce_nodes = 2000;
   // Sub-mutations per mutator application. 0: drawn uniformly from
   // 1..Mutator::max_simultaneous() (7 for in-place and splice mutators, 3
   // for code generation, 1 for runtime-assisted and whole-program ones),
@@ -86,6 +100,16 @@ struct FuzzConfig {
   int min_reruns = 5;
   int min_stable_reruns = 1;
   int max_reruns = 50;
+  // A candidate stops after clean_min_reruns reruns (not min_reruns) if
+  // none of its new edges failed a determinism check before and no rerun
+  // lost an edge. Otherwise min_reruns apply. The rule also applies to
+  // imports (with min_reruns or import_reruns).
+  int clean_min_reruns = 2;
+  // With import_all, an import runs this many times after its first run,
+  // not min_reruns times. The files of a corpus directory passed the check
+  // in an earlier session. Each run must succeed, and min_stable_reruns
+  // and max_reruns apply.
+  int import_reruns = 1;
   // Edges that failed the determinism check this many times are treated as
   // seen forever (they only cost re-runs). They are not counted as found.
   int flaky_threshold = 50;
@@ -104,6 +128,9 @@ struct FuzzConfig {
   // program gets several rounds of generated code, like the 10
   // instructions of Fuzzilli's GenerativeEngine.
   int scratch_codegen_links = 3;
+  // Probability that a mutation chain focuses its edits inside one function
+  // body (`stages.mutate.focus_chain`). 0 disables focused chains.
+  double focus_chain = 0.0;
   bool minimize = true;
   // Minimizer probes run with a timeout derived from the execution time of
   // the program being reduced:
@@ -114,6 +141,15 @@ struct FuzzConfig {
   double probe_timeout_factor = 5;
   double probe_timeout_extra_ms = 20;
   double probe_timeout_min_ms = 50;
+  // After each kept reduction, the timeout follows the run time of the
+  // probe of that reduction:
+  //   clamp(probe_timeout_tighten_factor * probe_time +
+  //         probe_timeout_tighten_extra_ms, probe_timeout_min_ms, first
+  //         timeout)
+  // A smaller program runs faster, so an endless probe costs less. A factor
+  // of 0 keeps the first timeout.
+  double probe_timeout_tighten_factor = 2.5;
+  double probe_timeout_tighten_extra_ms = 50;
   // A minimized program must still qualify (reach its edges, or crash the
   // same way) in one of this many re-executions; otherwise the unminimized
   // program is kept. More than one because the target's own
@@ -123,6 +159,12 @@ struct FuzzConfig {
   bool minimize_imports = false;
   // Keep imported programs that run successfully even without new edges.
   bool import_all = false;
+  // Time limit of each seed import execution in microseconds (0: use
+  // `target.timeout_us`).
+  uint64_t import_timeout_us = 0;
+  uint64_t ImportTimeoutUs() const {
+    return import_timeout_us > 0 ? import_timeout_us : target.timeout_us;
+  }
   // Programs generated from scratch when there is nothing to import.
   int initial_programs = 32;
   // The "init" block of the configuration (DESIGN.md 5.1) sets the import
@@ -140,23 +182,44 @@ struct FuzzConfig {
   // is a file of tools/change_targets.py (empty: no targets).
   std::string targets_file;
   bool watch_optimized = true;
+  // The share of the workers that admit a program for new optimized code
+  // features alone (Fuzzer::KeepFocused, OptimizedAdmitWorkers). The other
+  // workers only weigh these features. 0: all workers only weigh them.
+  double opt_admit_workers_fraction = 0.0;
   // Change-based fuzzing: use the focus of the targets file
   // (corpus/feature_weights.h).
   bool focus = true;
   // Report the crashes of minimizer probes and determinism reruns too.
   bool harvest_crashes = true;
+  // At the start, a target that does not crash on a failed DCHECK is an
+  // error (Fuzzer::CheckTargetCrashes). With this field, it is a warning.
+  bool allow_no_dcheck = false;
   // Give each new target process a random set of extra d8 flags
   // (engine/d8_flags.h). The reruns, the minimization and the crash triage
   // of a program keep the flags of the process that ran it.
   bool randomize_d8_flags = false;
-  // The flag profile of randomize_d8_flags: "maglev" or "turbolev"
+  // The flag profile of randomize_d8_flags: "maglev", "turbolev" or "fuzzilli"
   // (engine/d8_flags.h).
   std::string d8_flag_profile = "maglev";
+  // A `clusterfuzz_trials_config.json` file of V8 (empty: none). With
+  // randomize_d8_flags, each new target process also draws the d8 trials of
+  // the file (AddD8Trials in engine/d8_flags.h). Load() reads the file into
+  // `d8_trial_list`.
+  std::string d8_trials;
+  std::vector<D8Trial> d8_trial_list;
   // Coverage counters: the minimizer keeps only the new code edges and the
   // target features of a program (Worker::MinimizationProperty).
   bool minimize_code_edges = true;
   FeatureWeights::Params feature_weights;
-  MinimizerOptions minimizer;
+  // Corpus minimization uses an adaptive slow-program budget and gives
+  // `expressions` a small share with early stopping. The crash minimizer
+  // stays uncapped.
+  MinimizerOptions minimizer{/*max_tests=*/300,
+                             /*max_time_ms=*/30000,
+                             /*max_rounds=*/3,
+                             /*target_time_ms=*/1500,
+                             /*min_tests=*/16,
+                             /*expressions_share=*/0.15};
   // The minimizer's reducers, in the order they run (stages.minimize.reducers).
   // Empty: the default order (Minimizer::DefaultOrder).
   std::vector<std::string> minimizer_reducers;
@@ -174,6 +237,11 @@ struct FuzzConfig {
     SelectionConfig partners;
     SelectionConfig mutators;
     SelectionConfig generators;
+    // Swarm testing (core/swarm.h): each worker except worker 0 multiplies
+    // the mutator and generator weights by its own mask. JSON:
+    // "selection": {"swarm": true}. Flags: --swarm, --no-swarm. The
+    // `selection.swarm.*` tunables set the mask draw.
+    bool swarm = false;
   };
   SelectionSettings selection;
 
@@ -185,11 +253,14 @@ struct FuzzConfig {
   //     "prefix":   {"enabled": true, "min_values": 10, "extra_values": 5,
   //                  "from_scratch": true},
   //     "mutate":   {"consecutive": 5, "rounds": 0, "scratch_codegen": 3,
+  //                  "coalesce": true, "max_coalesce_merges": 3,
+  //                  "max_coalesce_edges": 2048, "max_coalesce_nodes": 2000,
   //                  "log": "events",
   //                  "capture": {"on": ["timeout"], "mutators": ["Splice"],
   //                  "max": 50}},
   //     "check":    {"min_reruns": 5, "min_stable_reruns": 1, "max_reruns": 50,
-  //     "flaky_threshold": 50}, "minimize": {"enabled": true, "max_tests": 300,
+  //     "clean_min_reruns": 2, "flaky_threshold": 50}, "minimize": {"enabled":
+  //     true, "max_tests": 300,
   //     ..., "probe_timeout_factor": 5,
   //                  "verify_attempts": 3, "capture": {"on": ["rejected"]}},
   //     "publish":  {"save_corpus": true}
@@ -207,8 +278,10 @@ struct FuzzConfig {
   // as reproducible if any of them crashes again (with any signature) ...
   int crash_reruns = 3;
   // ... and the re-executions stop early once this many crashed again:
-  // that is deterministic enough.
+  // that is deterministic enough. Each re-execution has this many times the
+  // target timeout (at least 1), like Fuzzilli.
   int crash_reruns_stop_after = 2;
+  double crash_rerun_timeout_factor = 2.0;
   // Crash files saved per signature; later crashes with the same signature
   // are only counted. At most `minimize_crashes_per_signature` crashes of
   // one signature hold a minimize slot at the same time. A crash gives back
@@ -227,13 +300,14 @@ struct FuzzConfig {
   // runs it in up to this many plain d8 processes, within
   // crash_history_budget_sec, and writes how many crashed (0: no runs).
   int crash_bundle_runs = 3;
-  // Budget for minimizing crashes (they are rare and worth more tests than
-  // corpus programs).
+  // Budget for minimizing crashes. `target_time_ms` is 0 and
+  // `expressions_share` is 1, so crash minimization stays uncapped.
   MinimizerOptions crash_minimizer{/*max_tests=*/2000,
                                    /*max_time_ms=*/120000,
                                    /*max_rounds=*/10,
-                                   /*target_time_ms=*/120000,
-                                   /*min_tests=*/200};
+                                   /*target_time_ms=*/0,
+                                   /*min_tests=*/200,
+                                   /*expressions_share=*/1.0};
   // The reducers of the crash minimizer, in the order they run
   // (crash_minimizer.reducers). An empty list gives the default order,
   // Minimizer::CrashOrder().

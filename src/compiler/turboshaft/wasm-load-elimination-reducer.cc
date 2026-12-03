@@ -133,9 +133,10 @@ void WasmLoadEliminationAnalyzer::ProcessBlock(const Block& block,
         break;
       case Opcode::kAtomicRMW:
       case Opcode::kAtomicWord32Pair:
+      case Opcode::kMemoryBarrier:
         // Despite this being unrelated to struct operations, we have to
-        // invalidate the state because linear-memory atomic operations could be
-        // used to sync among threads.
+        // invalidate the state because linear-memory atomic operations and
+        // memory barriers could be used to sync among threads.
         if (v8_flags.wasm_shared) {
           memory_.InvalidateMutableSharedBase();
         }
@@ -155,14 +156,13 @@ void WasmLoadEliminationAnalyzer::ProcessBlock(const Block& block,
       case Opcode::kRetain:
       case Opcode::kDidntThrow:
       case Opcode::kCheckException:
-      case Opcode::kMemoryBarrier:
       case Opcode::kJSStackCheck:
       case Opcode::kWasmStackCheck:
       case Opcode::kSimd128LaneMemory:
       case Opcode::kWasmIncCoverageCounter:
       case Opcode::kParameter:
       case Opcode::kSetStackPointer:
-      case Opcode::kWasmFXArgBuffer:
+      case Opcode::kWasmRefFunc:
         // We explicitly break for those operations that have can_write effects
         // but don't actually write, or cannot interfere with load elimination.
         break;
@@ -183,6 +183,8 @@ void WasmLoadEliminationAnalyzer::ProcessBlock(const Block& block,
       case Opcode::kWasmTypeCheck:
       case Opcode::kWasmTypeAnnotation:
       case Opcode::kWasmTypeCast:
+      case Opcode::kWasmRefI31:
+      case Opcode::kWasmI31Get:
         // We explicitly break for these opcodes so that we don't call
         // InvalidateAllNonAliasingInputs on their inputs, since they don't
         // really create aliases. (and also, they don't write so it's
@@ -664,21 +666,11 @@ bool WasmLoadEliminationAnalyzer::BeginBlock(const Block* block) {
   constexpr int kForwardEdgeOffset = 1;
 
   bool loop_needs_revisit = false;
-  // Start a new snapshot for this block by merging information from
-  // predecessors.
-  auto merge_aliases = [&](AliasKey key,
-                           base::Vector<const bool> predecessors) -> bool {
-    if (for_loop_revisit && predecessors[kForwardEdgeOffset] &&
-        !predecessors[kBackedgeOffset]) {
-      // The backedge doesn't think that {key} is no-alias, but the loop
-      // header previously thought it was --> need to revisit.
-      loop_needs_revisit = true;
-    }
-    return base::all_of(predecessors);
-  };
-  non_aliasing_objects_.StartNewSnapshot(
-      base::VectorOf(predecessor_alias_snapshots_), merge_aliases);
-
+  // Switch {memory_} before {non_aliasing_objects_} so rolling back
+  // branch-/loop-local allocations clears their keys before their aliasing
+  // bit reverts to false (avoiding transient `offset_keys_` insertions in
+  // `OnAliasingChange`).
+  //
   // Merging for {memory_} means setting values to Invalid unless all
   // predecessors have the same value.
   // TODO(dmercadier): we could insert of Phis during the pass to merge existing
@@ -698,6 +690,19 @@ bool WasmLoadEliminationAnalyzer::BeginBlock(const Block* block) {
   };
   memory_.StartNewSnapshot(base::VectorOf(predecessor_memory_snapshots_),
                            merge_memory);
+
+  auto merge_aliases = [&](AliasKey key,
+                           base::Vector<const bool> predecessors) -> bool {
+    if (for_loop_revisit && predecessors[kForwardEdgeOffset] &&
+        !predecessors[kBackedgeOffset]) {
+      // The backedge doesn't think that {key} is no-alias, but the loop
+      // header previously thought it was --> need to revisit.
+      loop_needs_revisit = true;
+    }
+    return base::all_of(predecessors);
+  };
+  non_aliasing_objects_.StartNewSnapshot(
+      base::VectorOf(predecessor_alias_snapshots_), merge_aliases);
 
   if constexpr (for_loop_revisit) {
     phi_replacements_backups_.clear();

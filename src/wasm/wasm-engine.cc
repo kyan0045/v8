@@ -638,14 +638,14 @@ bool WasmEngine::SyncValidate(Isolate* isolate, WasmEnabledFeatures enabled,
   TRACE_EVENT("v8.wasm", "wasm.SyncValidate");
   if (bytes.empty()) return false;
 
-  WasmDetectedFeatures unused_detected_features;
-  auto result =
-      DecodeWasmModule(isolate, enabled, bytes, true, DecodingMethod::kSync,
-                       &unused_detected_features);
+  WasmDetectedFeatures detected_features;
+  auto result = DecodeWasmModule(isolate, enabled, bytes, true,
+                                 DecodingMethod::kSync, &detected_features);
   if (result.failed()) return false;
   WasmError error = ValidateAndSetBuiltinImports(
-      result.value().get(), bytes, compile_imports, &unused_detected_features);
-  return !error.has_error();
+      result.value().get(), bytes, compile_imports, &detected_features);
+  if (error.has_error()) return false;
+  return !ValidateDetectedFeatures(detected_features).has_error();
 }
 
 MaybeDirectHandle<WasmModuleObject> WasmEngine::SyncCompile(
@@ -653,6 +653,10 @@ MaybeDirectHandle<WasmModuleObject> WasmEngine::SyncCompile(
     CompileTimeImports compile_imports, ErrorThrower* thrower,
     base::UniqueArray<const uint8_t> bytes, std::string_view source_url,
     MaybeDirectHandle<Map> maybe_map) {
+  if (v8_flags.jitless && !v8_flags.wasm_jitless) {
+    thrower->CompileError("Wasm code generation disallowed in jitless mode");
+    return {};
+  }
   int compilation_id = next_compilation_id_.fetch_add(1);
   TRACE_EVENT("v8.wasm", "wasm.SyncCompile", "id", compilation_id);
   v8::metrics::Recorder::ContextId context_id =
@@ -674,6 +678,10 @@ MaybeDirectHandle<WasmModuleObject> WasmEngine::SyncCompile(
             ValidateAndSetBuiltinImports(module.get(), bytes.as_span(),
                                          compile_imports, &detected_features)) {
       thrower->CompileError("%s @+%u", error.message().c_str(), error.offset());
+      return {};
+    }
+    if (WasmError error = ValidateDetectedFeatures(detected_features)) {
+      thrower->CompileFailed(error);
       return {};
     }
   }
@@ -2111,13 +2119,15 @@ namespace {
 
 struct GlobalWasmState {
   // Note: The order of fields is important here, as the WasmEngine's destructor
-  // must run first. It contains a barrier which ensures that background threads
-  // finished, and that has to happen before the WasmCodeManager gets destroyed.
+  // must run first (so `engine` must be declared last). It contains a barrier
+  // which ensures that background threads finished before the WasmCodeManager
+  // gets destroyed, and its destructor may access other global state (such as
+  // `type_names_provider` for off-heap memory estimation).
   WasmCodeManager code_manager;
   WasmImportWrapperCache import_wrapper_cache;
   WasmStackEntryWrapperCache stack_wrapper_cache;
-  WasmEngine engine;
   CanonicalTypeNamesProvider type_names_provider;
+  WasmEngine engine;
 };
 
 GlobalWasmState* global_wasm_state = nullptr;

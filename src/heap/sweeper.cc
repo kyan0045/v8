@@ -36,6 +36,7 @@
 #include "src/heap/remembered-set.h"
 #include "src/heap/slot-set.h"
 #include "src/heap/zapping.h"
+#include "src/objects/free-space-inl.h"
 #include "src/objects/hash-table.h"
 #include "src/objects/heap-object-set-map-inl.h"
 #include "src/objects/instance-type.h"
@@ -94,24 +95,21 @@ class Sweeper::ConcurrentMajorSweeper final {
   LocalSweeper local_sweeper_;
 };
 
-static constexpr auto kNewSpace =
-    v8_flags.sticky_mark_bits.value() ? OLD_SPACE : NEW_SPACE;
-
 class Sweeper::ConcurrentMinorSweeper final {
  public:
   explicit ConcurrentMinorSweeper(Sweeper* sweeper)
       : sweeper_(sweeper), local_sweeper_(sweeper_) {}
 
   bool ConcurrentSweepSpace(JobDelegate* delegate, bool is_main_thread) {
-    DCHECK(IsValidSweepingSpace(kNewSpace));
+    DCHECK(IsValidSweepingSpace(NEW_SPACE));
     while (!delegate->ShouldYield()) {
-      NormalPage* page = sweeper_->GetSweepingPageSafe(kNewSpace);
+      NormalPage* page = sweeper_->GetSweepingPageSafe(NEW_SPACE);
       if (page == nullptr) {
         TRACE_GC_NOTE("Sweeper::ConcurrentMinorSweeper Finished");
         return true;
       }
       local_sweeper_.ParallelSweepPage(
-          page, kNewSpace, SweepingMode::kLazyOrConcurrent, is_main_thread);
+          page, NEW_SPACE, SweepingMode::kLazyOrConcurrent, is_main_thread);
     }
     TRACE_GC_NOTE("Sweeper::ConcurrentMinorSweeper Preempted");
     return false;
@@ -586,10 +584,7 @@ class PromotedPageRecordMigratedSlotVisitor final
 #ifdef THREAD_SANITIZER
       MemoryChunk::FromHeapObject(key_object)->SynchronizedLoad();
 #endif  // THREAD_SANITIZER
-      // With sticky mark-bits we don't need to update the remembered set for
-      // just promoted objects, since everything is promoted.
-      if (!v8_flags.sticky_mark_bits &&
-          HeapLayout::InYoungGeneration(key_object)) {
+      if (HeapLayout::InYoungGeneration(key_object)) {
         indices.insert(i.as_int());
       }
     }
@@ -634,9 +629,7 @@ class PromotedPageRecordMigratedSlotVisitor final
 #ifdef THREAD_SANITIZER
     value_chunk->SynchronizedLoad();
 #endif  // THREAD_SANITIZER
-    // With sticky mark-bits we don't need to update the remembered set for
-    // just promoted objects, since everything is promoted.
-    if (!v8_flags.sticky_mark_bits && value_chunk->InYoungGeneration()) {
+    if (value_chunk->InYoungGeneration()) {
       RememberedSet<OLD_TO_NEW_BACKGROUND>::Insert<AccessMode::ATOMIC>(
           host_page_, host_chunk_->Offset(slot));
     } else if (value_chunk->InWritableSharedSpace()) {
@@ -688,7 +681,7 @@ void ZapDeadObjectsInRange(Heap* heap, Address dead_start, Address dead_end,
     }
     WritableFreeSpace free_space =
         WritableFreeSpace::ForNonExecutableMemory(dead_start, free_size);
-    heap->CreateFillerObjectAtBackground(free_space);
+    FreeSpace::InitializeFiller(heap, free_space);
   }
 }
 
@@ -716,8 +709,8 @@ void Sweeper::LocalSweeper::ParallelIteratePromotedPage(MutablePage* page) {
       DCHECK(!page->is_evacuation_candidate());
       const ZappingMode zapping_mode = ShouldZapDeadObjectsOnPage();
       Address dead_start = page->area_start();
-      for (auto [object, size] :
-           LiveObjectRange(static_cast<NormalPage*>(page))) {
+      for (auto [object, size] : LiveObjectRange<ConcurrencyMode::kConcurrent>(
+               static_cast<NormalPage*>(page))) {
         record_visitor.Process(object);
         if (zapping_mode != ZappingMode::kNone) {
           Address dead_end = object.address();
@@ -794,7 +787,7 @@ void Sweeper::StartMinorSweeping() {
   DCHECK_EQ(GarbageCollector::MINOR_MARK_SWEEPER,
             heap_->tracer()->GetCurrentCollector());
   minor_sweeping_state_.StartSweeping();
-  int new_space_index = GetSweepSpaceIndex(kNewSpace);
+  int new_space_index = GetSweepSpaceIndex(NEW_SPACE);
   std::sort(sweeping_list_[new_space_index].begin(),
             sweeping_list_[new_space_index].end(),
             ComparePagesForSweepingOrder);
@@ -803,11 +796,6 @@ void Sweeper::StartMinorSweeping() {
 namespace {
 bool ShouldUpdateRememberedSets(Heap* heap) {
   DCHECK_EQ(0, heap->new_lo_space()->Size());
-  if (v8_flags.sticky_mark_bits) {
-    // TODO(333906585): Update OLD_TO_SHARED remembered set for promoted
-    // objects.
-    return false;
-  }
   if (heap->new_space()->Size() > 0) {
     // Keep track of OLD_TO_NEW slots
     return true;
@@ -840,7 +828,8 @@ void ZapDeadObjectsOnPage(Heap* heap, NormalPage* p) {
   }
   Address dead_start = p->area_start();
   // Iterate over the page using the live objects.
-  for (auto [object, size] : LiveObjectRange(p)) {
+  for (auto [object, size] :
+       LiveObjectRange<ConcurrencyMode::kSynchronous>(p)) {
     Address dead_end = object.address();
     ZapDeadObjectsInRange(heap, dead_start, dead_end, zapping_mode);
     dead_start = dead_end + size.value();
@@ -994,7 +983,7 @@ void Sweeper::FinishMinorJobs() {
         is_main_thread ? ThreadKind::kMain : ThreadKind::kBackground,
         perfetto::Flow::ProcessScoped(minor_sweeping_state_.trace_id()));
     main_thread_local_sweeper_.ParallelSweepSpace(
-        kNewSpace, SweepingMode::kLazyOrConcurrent, is_main_thread);
+        NEW_SPACE, SweepingMode::kLazyOrConcurrent, is_main_thread);
     // Array buffer sweeper may have grabbed a page for iteration to contribute.
     // Wait until it has finished iterating.
     main_thread_local_sweeper_.ContributeAndWaitForPromotedPagesIteration();
@@ -1005,8 +994,8 @@ void Sweeper::FinishMinorJobs() {
   // All jobs are done but we still remain in sweeping state here.
   DCHECK(minor_sweeping_in_progress());
 
-  CHECK(sweeping_list_[GetSweepSpaceIndex(kNewSpace)].empty());
-  DCHECK(IsSweepingDoneForSpace(kNewSpace));
+  CHECK(sweeping_list_[GetSweepSpaceIndex(NEW_SPACE)].empty());
+  DCHECK(IsSweepingDoneForSpace(NEW_SPACE));
 
   DCHECK_EQ(promoted_pages_for_iteration_count_,
             iterated_promoted_pages_count_);
@@ -1053,14 +1042,6 @@ V8_INLINE size_t Sweeper::FreeAndProcessFreedMemory(
     ZeroOrDiscardUnusedMemory(page, free_start, size);
   }
 
-  if (v8_flags.sticky_mark_bits) {
-    // Clear the bitmap, since fillers or slack may still be marked from black
-    // allocation.
-    page->marking_bitmap()->ClearRange<AccessMode::NON_ATOMIC>(
-        MarkingBitmap::AddressToIndex(free_start),
-        MarkingBitmap::AddressToIndex(free_end));
-  }
-
   return freed_bytes;
 }
 
@@ -1091,7 +1072,7 @@ void Sweeper::ZeroOrDiscardUnusedMemory(NormalPage* page, Address addr,
 
   std::optional<RwxMemoryWriteScope> scope;
   if (page->is_executable()) {
-    scope.emplace("For zeroing unused memory.");
+    scope.emplace("For discarding and zeroing unused memory.");
   }
   const std::optional<base::AddressRegion> discard_area =
       ComputeDiscardMemoryArea(unused_start, unused_end);
@@ -1107,14 +1088,10 @@ void Sweeper::ZeroOrDiscardUnusedMemory(NormalPage* page, Address addr,
 #endif  // !defined(V8_OS_WIN)
 
   if (kDiscardEmptyPages && discard_area) {
-    {
-      v8::PageAllocator* page_allocator =
-          heap_->memory_allocator()->page_allocator(page->owner_identity());
-      DiscardSealedMemoryScope discard_scope("Discard unused memory");
-      CHECK(page_allocator->DiscardSystemPages(
-          reinterpret_cast<void*>(discard_area->begin()),
-          discard_area->size()));
-    }
+    v8::PageAllocator* page_allocator =
+        heap_->memory_allocator()->page_allocator(page->owner_identity());
+    CHECK(page_allocator->DiscardSystemPages(
+        reinterpret_cast<void*>(discard_area->begin()), discard_area->size()));
 
     if (v8_flags.zero_unused_memory) {
       // Now zero unused memory right before and after the discarded OS pages to
@@ -1201,9 +1178,7 @@ void Sweeper::CleanupTypedSlotsInFreeMemory(
 
 void Sweeper::ClearMarkBitsAndHandleLivenessStatistics(NormalPage* page,
                                                        size_t live_bytes) {
-  if (!v8_flags.sticky_mark_bits) {
-    page->marking_bitmap()->Clear<AccessMode::NON_ATOMIC>();
-  }
+  page->marking_bitmap()->Clear<AccessMode::NON_ATOMIC>();
   // Keep the old live bytes counter of the page until RefillFreeList, where
   // the space size is refined.
   // The allocated_bytes() counter is precisely the total size of objects.
@@ -1260,28 +1235,37 @@ void Sweeper::RawSweep(NormalPage* p,
   // the given live object.
   Address free_start = p->area_start();
 
-  for (auto [object, size] : LiveObjectRange(p)) {
-    SYNCHRONIZATION_POINT_TEST_ONLY(is_main_thread ? "SweeperPerItemMainThread"
-                                                   : "SweeperPerItemBgThread");
-    DCHECK(marking_state_->IsMarked(object));
-    Address free_end = object.address();
-    if (free_end != free_start) {
-      FreeAndProcessFreedMemory(free_start, free_end, p, space,
-                                free_space_treatment_mode,
-                                should_reduce_memory);
-      CleanupRememberedSetEntriesForFreedMemory(
-          free_start, free_end, p, record_free_ranges, &free_ranges_map,
-          sweeping_mode);
-    }
-    live_bytes += size.value();
-    free_start = free_end + size.value();
+  auto sweep_live_objects = [&](auto live_objects) {
+    for (auto [object, size] : live_objects) {
+      SYNCHRONIZATION_POINT_TEST_ONLY(is_main_thread
+                                          ? "SweeperPerItemMainThread"
+                                          : "SweeperPerItemBgThread");
+      DCHECK(marking_state_->IsMarked(object));
+      Address free_end = object.address();
+      if (free_end != free_start) {
+        FreeAndProcessFreedMemory(free_start, free_end, p, space,
+                                  free_space_treatment_mode,
+                                  should_reduce_memory);
+        CleanupRememberedSetEntriesForFreedMemory(
+            free_start, free_end, p, record_free_ranges, &free_ranges_map,
+            sweeping_mode);
+      }
+      live_bytes += size.value();
+      free_start = free_end + size.value();
 
-    if (active_system_pages_after_sweeping) {
-      MemoryChunk* chunk = p->Chunk();
-      active_system_pages_after_sweeping->Add(
-          chunk->Offset(free_end), chunk->Offset(free_start),
-          MemoryAllocator::GetCommitPageSizeBits());
+      if (active_system_pages_after_sweeping) {
+        MemoryChunk* chunk = p->Chunk();
+        active_system_pages_after_sweeping->Add(
+            chunk->Offset(free_end), chunk->Offset(free_start),
+            MemoryAllocator::GetCommitPageSizeBits());
+      }
     }
+  };
+  if ((is_main_thread || sweeping_mode == SweepingMode::kEagerDuringGC) &&
+      !p->is_writable_shared()) {
+    sweep_live_objects(LiveObjectRange<ConcurrencyMode::kSynchronous>(p));
+  } else {
+    sweep_live_objects(LiveObjectRange<ConcurrencyMode::kConcurrent>(p));
   }
 
   // If there is free memory after the last live object also free that.
@@ -1605,7 +1589,7 @@ bool Sweeper::ShouldRefillFreelistForSpace(AllocationSpace space) const {
 
 void Sweeper::SweepEmptyNewSpacePage(NormalPage* page) {
   DCHECK(v8_flags.minor_ms);
-  DCHECK_EQ(kNewSpace, page->owner_identity());
+  DCHECK_EQ(NEW_SPACE, page->owner_identity());
   DCHECK_EQ(0, page->live_bytes());
   DCHECK(page->marking_bitmap()->IsClean());
   DCHECK(heap_->IsMainThread());
@@ -1613,12 +1597,8 @@ void Sweeper::SweepEmptyNewSpacePage(NormalPage* page) {
   DCHECK_EQ(NormalPage::ConcurrentSweepingState::kDone,
             page->concurrent_sweeping_state());
 
-  PagedSpaceBase* paged_space = nullptr;
-  if (v8_flags.sticky_mark_bits) {
-    paged_space = heap_->sticky_space();
-  } else {
-    paged_space = PagedNewSpace::From(heap_->new_space())->paged_space();
-  }
+  PagedSpaceBase* paged_space =
+      PagedNewSpace::From(heap_->new_space())->paged_space();
 
   Address start = page->area_start();
   size_t size = page->area_size();

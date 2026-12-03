@@ -463,7 +463,6 @@ LiveRange* LiveRange::SplitAt(LifetimePosition position, Zone* zone) {
   }
 #endif
 
-  result->top_level_ = TopLevel();
   result->next_ = next_;
   next_ = result;
 
@@ -1168,14 +1167,12 @@ RegisterAllocationData::RegisterAllocationData(
                                     this->config()->num_double_registers(),
                                 nullptr, allocation_zone()),
       fixed_simd128_live_ranges_(allocation_zone()),
-      delayed_references_(allocation_zone()),
       assigned_registers_(nullptr),
       assigned_double_registers_(nullptr),
       preassigned_slot_ranges_(zone),
       spill_state_(code->InstructionBlockCount(), ZoneVector<LiveRange*>(zone),
                    zone),
-      tick_counter_(tick_counter),
-      slot_for_const_range_(zone) {
+      tick_counter_(tick_counter) {
   if (kFPAliasing == AliasingKind::kCombine) {
     fixed_float_live_ranges_.resize(
         kNumberOfFixedRangesPerRegister * this->config()->num_float_registers(),
@@ -1442,9 +1439,8 @@ bool RegisterAllocationData::IsBlockBoundary(LifetimePosition pos) const {
 ConstraintBuilder::ConstraintBuilder(RegisterAllocationData* data)
     : data_(data) {}
 
-void ConstraintBuilder::AllocateFixed(UnallocatedOperand* operand, int pos,
-                                      bool is_tagged, bool is_input,
-                                      bool is_output) {
+void ConstraintBuilder::AllocateFixed(UnallocatedOperand* operand,
+                                      bool is_input, bool is_output) {
   TRACE("Allocating fixed reg for op %d\n", operand->virtual_register());
   DCHECK(operand->HasFixedPolicy());
   InstructionOperand allocated;
@@ -1512,13 +1508,6 @@ void ConstraintBuilder::AllocateFixed(UnallocatedOperand* operand, int pos,
     data()->MarkFixedUse(rep, operand->fixed_register_index());
   }
   InstructionOperand::ReplaceWith(operand, &allocated);
-  if (is_tagged) {
-    TRACE("Fixed reg is tagged at %d\n", pos);
-    Instruction* instr = code()->InstructionAt(pos);
-    if (instr->HasReferenceMap()) {
-      instr->reference_map()->RecordReference(*AllocatedOperand::cast(operand));
-    }
-  }
 }
 
 void ConstraintBuilder::MeetRegisterConstraints() {
@@ -1552,7 +1541,7 @@ void ConstraintBuilder::MeetRegisterConstraintsForLastInstructionInBlock(
     TopLevelLiveRange* range = data()->GetLiveRangeFor(output_vreg);
     bool assigned = false;
     if (output->HasFixedPolicy()) {
-      AllocateFixed(output, -1, false, false, true);
+      AllocateFixed(output, false, true);
       // This value is produced on the stack, we never need to spill it.
       if (output->IsStackSlot()) {
         DCHECK(LocationOperand::cast(output)->index() <
@@ -1592,7 +1581,7 @@ void ConstraintBuilder::MeetConstraintsAfter(int instr_index) {
   for (size_t i = 0; i < first->TempCount(); i++) {
     UnallocatedOperand* temp = UnallocatedOperand::cast(first->TempAt(i));
     if (temp->HasFixedPolicy()) {
-      AllocateFixed(temp, instr_index, false, false, false);
+      AllocateFixed(temp, false, false);
     }
   }
   // Handle constant/fixed output operands.
@@ -1613,18 +1602,20 @@ void ConstraintBuilder::MeetConstraintsAfter(int instr_index) {
       int output_vreg = first_output->virtual_register();
       UnallocatedOperand output_copy(UnallocatedOperand::REGISTER_OR_SLOT,
                                      output_vreg);
-      bool is_tagged = code()->IsReference(output_vreg);
       if (first_output->HasSecondaryStorage()) {
         range->MarkHasPreassignedSlot();
         data()->preassigned_slot_ranges().push_back(
             std::make_pair(range, first_output->GetSecondaryStorage()));
       }
-      AllocateFixed(first_output, instr_index, is_tagged, false, true);
+      AllocateFixed(first_output, false, true);
 
       // This value is produced on the stack, we never need to spill it.
       if (first_output->IsStackSlot()) {
         DCHECK(LocationOperand::cast(first_output)->index() <
                data()->frame()->GetTotalFrameSlotCount());
+        // InitializeCallBuffer keeps stack returns off the call's outputs;
+        // EmitPrepareResults reads them via Peek after the call.
+        DCHECK_IMPLIES(code()->IsReference(output_vreg), !first->IsCall());
         range->SetSpillOperand(LocationOperand::cast(first_output));
         range->SetSpillStartIndex(instr_index + 1);
         assigned = true;
@@ -1645,57 +1636,26 @@ void ConstraintBuilder::MeetConstraintsAfter(int instr_index) {
 void ConstraintBuilder::MeetConstraintsBefore(int instr_index) {
   Instruction* second = code()->InstructionAt(instr_index);
   // Handle fixed input operands of second instruction.
-  ZoneVector<TopLevelLiveRange*>* spilled_consts = nullptr;
   for (size_t i = 0; i < second->InputCount(); i++) {
     InstructionOperand* input = second->InputAt(i);
     if (input->IsImmediate()) {
       continue;  // Ignore immediates.
     }
     UnallocatedOperand* cur_input = UnallocatedOperand::cast(input);
-    if (cur_input->HasSlotPolicy()) {
-      TopLevelLiveRange* range =
-          data()->GetLiveRangeFor(cur_input->virtual_register());
-      if (range->HasSpillOperand() && range->GetSpillOperand()->IsConstant()) {
-        bool already_spilled = false;
-        if (spilled_consts == nullptr) {
-          spilled_consts =
-              allocation_zone()->New<ZoneVector<TopLevelLiveRange*>>(
-                  allocation_zone());
-        } else {
-          auto it =
-              std::find(spilled_consts->begin(), spilled_consts->end(), range);
-          already_spilled = it != spilled_consts->end();
-        }
-        auto it = data()->slot_for_const_range().find(range);
-        if (it == data()->slot_for_const_range().end()) {
-          DCHECK(!already_spilled);
-          int width = ByteWidthForStackSlot(range->representation());
-          int index = data()->frame()->AllocateSpillSlot(width);
-          auto* slot = AllocatedOperand::New(allocation_zone(),
-                                             LocationOperand::STACK_SLOT,
-                                             range->representation(), index);
-          it = data()->slot_for_const_range().emplace(range, slot).first;
-        }
-        if (!already_spilled) {
-          auto* slot = it->second;
-          int input_vreg = cur_input->virtual_register();
-          UnallocatedOperand input_copy(UnallocatedOperand::REGISTER_OR_SLOT,
-                                        input_vreg);
-          // Spill at every use position for simplicity, this case is very rare.
-          data()->AddGapMove(instr_index, Instruction::END, input_copy, *slot);
-          if (second->HasReferenceMap() && code()->IsReference(input_vreg)) {
-            second->reference_map()->RecordReference(*slot);
-          }
-          spilled_consts->push_back(range);
-        }
-      }
-    }
+    // OperandForDeopt and UpdateRenames lower all constant FrameState inputs to
+    // immediates
+    CHECK_IMPLIES(cur_input->HasSlotPolicy(),
+                  !code()->IsConstant(cur_input->virtual_register()));
     if (cur_input->HasFixedPolicy()) {
       int input_vreg = cur_input->virtual_register();
       UnallocatedOperand input_copy(UnallocatedOperand::REGISTER_OR_SLOT,
                                     input_vreg);
-      bool is_tagged = code()->IsReference(input_vreg);
-      AllocateFixed(cur_input, instr_index, is_tagged, true, false);
+      AllocateFixed(cur_input, true, false);
+      // InitializeCallBuffer keeps stack arguments of non-tail calls off the
+      // call's inputs (EmitPrepareArguments pushes them), and VisitTailCall
+      // never calls MarkAsCall().
+      DCHECK_IMPLIES(input->IsStackSlot() && code()->IsReference(input_vreg),
+                     !second->IsCall());
       data()->AddGapMove(instr_index, Instruction::END, input_copy, *cur_input);
     }
   }
@@ -1707,22 +1667,16 @@ void ConstraintBuilder::MeetConstraintsBefore(int instr_index) {
     if (!second_output->HasSameAsInputPolicy()) continue;
     UnallocatedOperand* cur_input =
         UnallocatedOperand::cast(second->InputAt(second_output->input_index()));
-    int output_vreg = second_output->virtual_register();
     int input_vreg = cur_input->virtual_register();
     UnallocatedOperand input_copy(UnallocatedOperand::REGISTER_OR_SLOT,
                                   input_vreg);
     *cur_input =
         UnallocatedOperand(*cur_input, second_output->virtual_register());
-    MoveOperands* gap_move = data()->AddGapMove(instr_index, Instruction::END,
-                                                input_copy, *cur_input);
-    DCHECK_NOT_NULL(gap_move);
-    if (code()->IsReference(input_vreg) && !code()->IsReference(output_vreg)) {
-      if (second->HasReferenceMap()) {
-        RegisterAllocationData::DelayedReference delayed_reference = {
-            second->reference_map(), &gap_move->source()};
-        data()->delayed_references().push_back(delayed_reference);
-      }
-    }
+    data()->AddGapMove(instr_index, Instruction::END, input_copy, *cur_input);
+    // VisitCall outputs use fixed registers; ia32 IEEE-754 calls are Float64.
+    DCHECK_IMPLIES(code()->IsReference(input_vreg) &&
+                       !code()->IsReference(second_output->virtual_register()),
+                   !second->IsCall());
   }
 }
 
@@ -1751,7 +1705,7 @@ void ConstraintBuilder::ResolvePhis(const InstructionBlock* block) {
       map_value->AddOperand(&move->destination());
       DCHECK(!code()
                   ->InstructionAt(cur_block->last_instruction_index())
-                  ->HasReferenceMap());
+                  ->IsCall());
     }
     TopLevelLiveRange* live_range = data()->GetLiveRangeFor(phi_vreg);
     int gap_index = block->first_instruction_index();
@@ -2407,13 +2361,13 @@ void LiveRangeBuilder::BuildLiveRanges() {
     // operand assigned.
     if (range->HasSpillOperand() && range->GetSpillOperand()->IsConstant()) {
       for (UsePosition* pos : range->positions()) {
-        if (pos->type() == UsePositionType::kRequiresSlot ||
-            pos->type() == UsePositionType::kRegisterOrSlotOrConstant) {
+        DCHECK_NE(pos->type(), UsePositionType::kRequiresSlot);
+        if (pos->type() == UsePositionType::kRegisterOrSlotOrConstant) {
           continue;
         }
         UsePositionType new_type = UsePositionType::kRegisterOrSlot;
         // Can't mark phis as needing a register.
-        if (!pos->pos().IsGapPosition()) {
+        if (pos->pos().IsInstructionPosition()) {
           new_type = UsePositionType::kRequiresRegister;
         }
         pos->set_register_beneficial(new_type);
@@ -2552,12 +2506,12 @@ void BundleBuilder::BuildBundles() {
         out->TryAddRange(out_range);
       }
       TRACE("Processing phi for v%d with %d:%d\n", phi->virtual_register(),
-            out_range->TopLevel()->vreg(), out_range->relative_id());
+            out_range->vreg(), out_range->relative_id());
       bool phi_interferes_with_backedge_input = false;
       for (auto input : phi->operands()) {
         TopLevelLiveRange* input_range = data()->GetLiveRangeFor(input);
-        TRACE("Input value v%d with range %d:%d\n", input,
-              input_range->TopLevel()->vreg(), input_range->relative_id());
+        TRACE("Input value v%d with range %d:%d\n", input, input_range->vreg(),
+              input_range->relative_id());
         LiveRangeBundle* input_bundle = input_range->get_bundle();
         if (input_bundle != nullptr) {
           TRACE("Merge\n");
@@ -2591,7 +2545,7 @@ void BundleBuilder::BuildBundles() {
       // value, because in case that input gets spilled it might introduce
       // a stack-to-stack move at the back-edge.
       if (phi_interferes_with_backedge_input) {
-        out_range->TopLevel()->set_spilling_at_loop_header_not_beneficial();
+        out_range->set_spilling_at_loop_header_not_beneficial();
       }
     }
     TRACE("Done block B%d\n", block_id);
@@ -2663,9 +2617,9 @@ LiveRangeBundle* LiveRangeBundle::TryMerge(LiveRangeBundle* lhs,
 void LiveRangeBundle::MergeSpillRangesAndClear() {
   DCHECK_IMPLIES(ranges_.empty(), intervals_.empty());
   SpillRange* target = nullptr;
-  for (auto range : ranges_) {
-    if (range->TopLevel()->HasSpillRange()) {
-      SpillRange* current = range->TopLevel()->GetSpillRange();
+  for (TopLevelLiveRange* range : ranges_) {
+    if (range->HasSpillRange()) {
+      SpillRange* current = range->GetSpillRange();
       if (target == nullptr) {
         target = current;
       } else if (target != current) {
@@ -2720,8 +2674,8 @@ void RegisterAllocator::SplitAndSpillRangesDefinedByMemoryOperand() {
       continue;
     }
     LifetimePosition start = range->Start();
-    TRACE("Live range %d:%d is defined by a spill operand.\n",
-          range->TopLevel()->vreg(), range->relative_id());
+    TRACE("Live range %d:%d is defined by a spill operand.\n", range->vreg(),
+          range->relative_id());
     LifetimePosition next_pos = start;
     if (next_pos.IsGapPosition()) {
       next_pos = next_pos.NextStart();
@@ -2763,8 +2717,7 @@ LiveRange* RegisterAllocator::SplitRangeAt(LiveRange* range,
          (GetInstructionBlock(code(), pos)->last_instruction_index() !=
           pos.ToInstructionIndex()));
 
-  LiveRange* result = range->SplitAt(pos, allocation_zone());
-  return result;
+  return range->SplitAt(pos, allocation_zone());
 }
 
 LiveRange* RegisterAllocator::SplitBetween(LiveRange* range,
@@ -3085,7 +3038,7 @@ LiveRange* LinearScanAllocator::AssignRegisterOnReload(LiveRange* range,
     // Shift the split position to the last gap position. This is to ensure that
     // if a connecting move is needed, that move coincides with the start of the
     // range that it defines.
-    new_end = new_end.IsGapPosition() ? new_end : new_end.FullStart().End();
+    new_end = new_end.RoundDownToGap();
     DCHECK_GT(new_end, range->Start());
     LiveRange* tail = SplitRangeAt(range, new_end);
     AddToUnhandled(tail);
@@ -4181,8 +4134,7 @@ bool LinearScanAllocator::TryAllocateFreeReg(
     // blocked. Shift the split position to the last gap position. This is to
     // ensure that if a connecting move is needed, that move coincides with the
     // start of the range that it defines. See crbug.com/1182985.
-    LifetimePosition gap_pos =
-        pos.IsGapPosition() ? pos : pos.FullStart().End();
+    LifetimePosition gap_pos = pos.RoundDownToGap();
     if (gap_pos <= current->Start()) return false;
     LiveRange* tail = SplitRangeAt(current, gap_pos);
     AddToUnhandled(tail);
@@ -4344,13 +4296,15 @@ void LinearScanAllocator::AllocateBlockedReg(LiveRange* current) {
     new_end = block_pos[reg].Start();
   }
 
-  // If there is no register available at all, we can only spill this range.
-  // Happens for instance on entry to deferred code where registers might
-  // become blocked yet we aim to reload ranges.
-  if (new_end == current->Start()) {
-    SpillBetween(current, new_end, register_use->pos());
-    return;
-  }
+  // Reaching new_end <= current->Start() means block_pos[reg].Start() clamped
+  // new_end, so even the best register is already blocked at current->Start()
+  // (use_pos[reg] <= block_pos[reg] <= current->Start().End()). Any range with
+  // a gap before register_use->pos() therefore satisfied use_pos[reg] <
+  // register_use->pos() and spilled above, leaving only oversubscription here.
+  CHECK_WITH_MSG(
+      new_end > current->Start(),
+      "Register oversubscription: instruction requires more registers than "
+      "available");
 
   // Split at the new end if we found one.
   if (new_end != current->End()) {
@@ -4652,12 +4606,7 @@ void OperandAssigner::CommitAssignment() {
     if (top_range->IsEmpty()) continue;
     InstructionOperand spill_operand;
     if (top_range->HasSpillOperand()) {
-      auto it = data()->slot_for_const_range().find(top_range);
-      if (it != data()->slot_for_const_range().end()) {
-        spill_operand = *it->second;
-      } else {
-        spill_operand = *top_range->GetSpillOperand();
-      }
+      spill_operand = *top_range->GetSpillOperand();
     } else if (top_range->HasSpillRange()) {
       spill_operand = top_range->GetSpillRangeOperand();
     }
@@ -4680,28 +4629,20 @@ void OperandAssigner::CommitAssignment() {
 ReferenceMapPopulator::ReferenceMapPopulator(RegisterAllocationData* data)
     : data_(data) {}
 
-bool ReferenceMapPopulator::SafePointsAreInOrder() const {
-  int safe_point = 0;
-  for (ReferenceMap* map : *data()->code()->reference_maps()) {
-    if (safe_point > map->instruction_position()) return false;
-    safe_point = map->instruction_position();
-  }
-  return true;
-}
-
 void ReferenceMapPopulator::PopulateReferenceMaps() {
-  DCHECK(SafePointsAreInOrder());
-  // Map all delayed references.
-  for (RegisterAllocationData::DelayedReference& delayed_reference :
-       data()->delayed_references()) {
-    delayed_reference.map->RecordReference(
-        AllocatedOperand::cast(*delayed_reference.operand));
+  InstructionSequence* code = data()->code();
+  ZoneVector<int> call_indices(data()->allocation_zone());
+  for (int i = 0, last = code->LastInstructionIndex(); i <= last; ++i) {
+    if (code->InstructionAt(i)->IsCall()) call_indices.push_back(i);
   }
+  if (call_indices.empty()) return;
+
   // Iterate over all safe point positions and record a pointer
   // for all spilled live ranges at this point.
   int last_range_start = 0;
-  const ReferenceMaps* reference_maps = data()->code()->reference_maps();
-  ReferenceMaps::const_iterator first_it = reference_maps->begin();
+  auto first_it = call_indices.begin();
+  const int fixed_slot_count = data()->frame()->GetFixedSlotCount();
+  Zone* code_zone = data()->code_zone();
   const size_t live_ranges_size = data()->live_ranges().size();
   // Select subset of `TopLevelLiveRange`s to process, sort them by their start.
   ZoneVector<TopLevelLiveRange*> candidate_ranges(data()->allocation_zone());
@@ -4724,7 +4665,7 @@ void ReferenceMapPopulator::PopulateReferenceMaps() {
     int start = range->Start().ToInstructionIndex();
     int end = range->Children().back()->End().ToInstructionIndex();
 
-    // Ranges should be sorted, so that the first reference map in the current
+    // Ranges should be sorted, so that the first call in the current
     // live range has to be after {first_it}.
     DCHECK_LE(last_range_start, start);
     last_range_start = start;
@@ -4732,10 +4673,10 @@ void ReferenceMapPopulator::PopulateReferenceMaps() {
 
     // Step across all the safe points that are before the start of this range,
     // recording how far we step in order to save doing this for the next range.
-    for (; first_it != reference_maps->end(); ++first_it) {
-      ReferenceMap* map = *first_it;
-      if (map->instruction_position() >= start) break;
+    for (; first_it != call_indices.end(); ++first_it) {
+      if (*first_it >= start) break;
     }
+    if (first_it == call_indices.end()) break;
 
     InstructionOperand spill_operand;
     if (range->HasSpillOperand() && !range->GetSpillOperand()->IsConstant()) {
@@ -4751,9 +4692,8 @@ void ReferenceMapPopulator::PopulateReferenceMaps() {
 
     LiveRange* cur = nullptr;
     // Step through the safe points to see whether they are in the range.
-    for (auto it = first_it; it != reference_maps->end(); ++it) {
-      ReferenceMap* map = *it;
-      int safe_point = map->instruction_position();
+    for (auto it = first_it; it != call_indices.end(); ++it) {
+      int safe_point = *it;
 
       // The safe points are sorted so we can stop searching here.
       if (safe_point - 1 > end) break;
@@ -4792,26 +4732,25 @@ void ReferenceMapPopulator::PopulateReferenceMaps() {
         continue;
       }
 
-      // Check if the live range is spilled and the safe point is after
+      // Calls clobber all allocatable registers at `safe_point_pos`, so any
+      // child range covering a call must be spilled.
+      DCHECK(cur->spilled());
+
+      // Check if the live range has a spill slot and the safe point is after
       // the spill position.
       int spill_index = range->spill_start_index();
       if (!spill_operand.IsInvalid() && safe_point >= spill_index) {
         TRACE("Pointer for range %d (spilled at %d) at safe point %d\n",
               range->vreg(), spill_index, safe_point);
-        map->RecordReference(AllocatedOperand::cast(spill_operand));
-      }
-
-      if (!cur->spilled()) {
-        TRACE(
-            "Pointer in register for range %d:%d (start at %d) "
-            "at safe point %d\n",
-            range->vreg(), cur->relative_id(), cur->Start().value(),
-            safe_point);
-        InstructionOperand operand = cur->GetAssignedOperand();
-        DCHECK(!operand.IsStackSlot());
-        DCHECK(CanBeTaggedOrCompressedPointer(
-            AllocatedOperand::cast(operand).representation()));
-        map->RecordReference(AllocatedOperand::cast(operand));
+        int slot_index = LocationOperand::cast(spill_operand).index();
+        // Fixed frame-header slots (< fixed_slot_count, e.g. closure or
+        // context) and incoming arguments (< 0) are visited via frame layout.
+        if (slot_index >= fixed_slot_count) {
+          // Allocate in code_zone() so tagged_slots() survives until
+          // RecordSafepoint.
+          code->InstructionAt(safe_point)
+              ->RecordTaggedSlot(slot_index, code_zone);
+        }
       }
     }
   }
@@ -4935,9 +4874,7 @@ void LiveRangeConnector::ResolveControlFlow(const InstructionBlock* block,
       DCHECK(last->InputAt(i)->IsImmediate());
     }
     DCHECK_EQ(1, pred->SuccessorCount());
-    DCHECK(!code()
-                ->InstructionAt(pred->last_instruction_index())
-                ->HasReferenceMap());
+    DCHECK(!last->IsCall());
     gap_index = pred->last_instruction_index();
     position = Instruction::END;
   }

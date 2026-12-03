@@ -93,6 +93,10 @@ InstructionSelector::InstructionSelector(
       node_count_(node_count),
       phi_states_(zone)
 #endif
+#if V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
+      ,
+      params_to_decompress_(zone)
+#endif
 #if V8_TARGET_ARCH_ARM64 || defined(V8_ENABLE_APX_F)
       ,
       ccmp_cascade_info_(zone)
@@ -627,10 +631,27 @@ InstructionOperand ConstantOperandForDeopt(Isolate* isolate,
                  ? g->UseImmediate(constant)
                  : InstructionOperand();
     case Constant::kFloat64:
-      return (rep == MachineRepresentation::kFloat64 ||
-              rep == MachineRepresentation::kTagged)
-                 ? g->UseImmediate(constant)
-                 : InstructionOperand();
+      if (rep == MachineRepresentation::kFloat64 ||
+          rep == MachineRepresentation::kTagged) {
+        return g->UseImmediate(constant);
+      }
+      if (rep == MachineRepresentation::kWord32 ||
+          rep == MachineRepresentation::kWord64) {
+        // ConstantOp::Kind::kNumber is represented as Constant::kFloat64.
+        // When a Smi-valued Number constant is bitcast to Word32/Word64 (e.g.
+        // via TaggedBitcast[Smi] lowered as EmitIdentity), its raw Smi bits are
+        // Smi::FromInt(smi).ptr().
+        int smi;
+        if (DoubleToSmiInteger(constant.ToFloat64().value(), &smi)) {
+          Address smi_bits = Smi::FromInt(smi).ptr();
+          if (rep == MachineRepresentation::kWord32) {
+            return g->UseImmediate(static_cast<int32_t>(smi_bits));
+          }
+          DCHECK(Is64());
+          return g->UseImmediate64(static_cast<int64_t>(smi_bits));
+        }
+      }
+      return InstructionOperand();
     case Constant::kHeapObject:
     case Constant::kCompressedHeapObject: {
       if (constant.type() == Constant::kCompressedHeapObject
@@ -1227,6 +1248,37 @@ void InstructionSelector::InitializeCallBuffer(
         MachineRepresentation rep = location.GetType().representation();
 
         OpIndex output = buffer->output_nodes[i].node;
+#if V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
+        bool is_wasm_tagged_return = false;
+        if (!is_tail_call && buffer->descriptor->IsAnyWasmFunctionCall() &&
+            location.GetType() == MachineType::AnyTagged() && output.valid()) {
+          RegisterRepresentation out_rep;
+          if (buffer->output_nodes.size() == 1) {
+            for (OpIndex call_use : turboshaft_uses(output)) {
+              if (const DidntThrowOp* didnt_throw =
+                      this->Get(call_use).TryCast<DidntThrowOp>()) {
+                if (IsReallyUsed(call_use)) {
+                  is_wasm_tagged_return = true;
+                  out_rep = didnt_throw->outputs_rep()[0];
+                }
+                break;
+              }
+            }
+          } else if (IsReallyUsed(output)) {
+            is_wasm_tagged_return = true;
+            out_rep = Cast<ProjectionOp>(output).rep;
+          }
+          if (is_wasm_tagged_return) {
+            if (out_rep == RegisterRepresentation::Compressed()) {
+              rep = MachineRepresentation::kCompressed;
+            } else {
+              DCHECK_EQ(out_rep, RegisterRepresentation::Tagged());
+              buffer->output_nodes[i].needs_decompression = true;
+            }
+          }
+        }
+#endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
+
         InstructionOperand op = !output.valid()
                                     ? g.TempLocation(location)
                                     : g.DefineAsLocation(output, location);
@@ -1234,6 +1286,19 @@ void InstructionSelector::InitializeCallBuffer(
 
         // Caller frame slots are defined later via Peek in VisitCall.
         if (!UnallocatedOperand::cast(op).HasFixedSlotPolicy()) {
+#if V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
+          if (is_wasm_tagged_return) {
+            InstructionOperand temp_op = g.TempLocation(location);
+            MarkAsRepresentation(location.GetType().representation(), temp_op);
+            buffer->outputs.push_back(temp_op);
+            buffer->output_nodes[i].op =
+                location.IsRegister()
+                    ? g.UseRegisterForVreg(
+                          UnallocatedOperand::cast(temp_op).virtual_register())
+                    : temp_op;
+            continue;
+          }
+#endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
           buffer->outputs.push_back(op);
           buffer->output_nodes[i].node = {};
         }
@@ -1427,8 +1492,11 @@ bool InstructionSelector::IsSourcePositionUsed(OpIndex node) {
     return true;
   }
   const Operation& operation = this->Get(node);
-  // DidntThrow is where the actual call is generated.
-  if (operation.Is<DidntThrowOp>()) return true;
+  // DidntThrow (or CheckException when there is an exception or effect
+  // handler) is where the actual call is generated.
+  if (operation.Is<DidntThrowOp>() || operation.Is<CheckExceptionOp>()) {
+    return true;
+  }
   if (const LoadOp* load = operation.TryCast<LoadOp>()) {
     return load->kind.with_trap_handler;
   }
@@ -1512,6 +1580,7 @@ bool increment_effect_level_for_node(InstructionSelector* selector,
 void InstructionSelector::VisitBlock(const Block* block) {
   DCHECK(!current_block_);
   current_block_ = block;
+  seen_call_in_block_ = false;
   auto current_num_instructions = [&] {
     DCHECK_GE(kMaxInt, instructions_.size());
     return static_cast<int>(instructions_.size());
@@ -1538,6 +1607,14 @@ void InstructionSelector::VisitBlock(const Block* block) {
     if (current_num_instructions() == instruction_start) return true;
     std::reverse(instructions_.begin() + instruction_start,
                  instructions_.end());
+    if (!seen_call_in_block_) {
+      for (int i = instruction_start; i < current_num_instructions(); ++i) {
+        if (instructions_[i]->IsCall()) {
+          seen_call_in_block_ = true;
+          break;
+        }
+      }
+    }
     if (!node.valid()) return true;
     if (!source_positions_) return true;
 
@@ -1609,6 +1686,40 @@ void InstructionSelector::VisitBlock(const Block* block) {
                                    current_node_end};
     }
   }
+
+#if V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
+  if (!params_to_decompress_.empty()) {
+    DCHECK_NE(param_instructions_start_, -1);
+    OperandGenerator g(this);
+    ZoneVector<std::pair<OpIndex, InstructionOperand>> decompress_ops(zone());
+    decompress_ops.reserve(params_to_decompress_.size());
+    for (auto [node, index] : params_to_decompress_) {
+      LinkageLocation location = linkage()->GetParameterLocation(index);
+      InstructionOperand temp_op = g.TempLocation(location);
+      Emit(kArchNop, temp_op);
+      InstructionOperand use_op =
+          location.IsRegister()
+              ? g.UseRegisterForVreg(
+                    UnallocatedOperand::cast(temp_op).virtual_register())
+              : temp_op;
+      decompress_ops.push_back({node, use_op});
+    }
+    int nop_instructions_end = current_num_instructions();
+    for (auto [node, use_op] : decompress_ops) {
+      EmitDecompressTaggedParam(node, use_op);
+    }
+    // `instructions_` is stored in reverse execution order (higher indices are
+    // executed earlier in the block). Rotate so that all `kArchNop` parameter
+    // definitions are at the highest indices (executed first on function
+    // entry), followed by all `EmitDecompressTaggedParam` instructions, before
+    // any physical parameter register can be reused as an output.
+    std::rotate(instructions_.begin() + param_instructions_start_,
+                instructions_.begin() + nop_instructions_end,
+                instructions_.end());
+    params_to_decompress_.clear();
+  }
+  param_instructions_start_ = -1;
+#endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
 
   // We're done with the block.
   InstructionBlock* instruction_block =
@@ -1711,13 +1822,6 @@ void InstructionSelector::VisitLoadFramePointer(OpIndex node) {
 void InstructionSelector::VisitLoadStackPointer(OpIndex node) {
   OperandGenerator g(this);
   Emit(kArchStackPointer, g.DefineAsRegister(node));
-}
-
-void InstructionSelector::VisitWasmFXArgBuffer(OpIndex node) {
-  OperandGenerator g(this);
-  LinkageLocation arg_buffer = LinkageLocation::ForRegister(
-      WasmFXSuspendDescriptor::GetRegisterParameter(2).code());
-  Emit(kArchNop, g.DefineAsLocation(node, arg_buffer));
 }
 #endif  // V8_ENABLE_WEBASSEMBLY
 
@@ -1897,25 +2001,28 @@ bool InstructionSelector::CanEmitIdentityForTaggedBitcast(OpIndex node) {
       TaggedBitcastOp::Kind::kHeapObject) {
     return true;
   }
-  // Because instructions are selected bottom-up within {current_block_}, all
-  // same-block uses of {node} have already been visited. EmitIdentity is safe
-  // if all uses are in {current_block_} (and not Phis) at the same effect
-  // level, ensuring no call or allocation can intervene between {node} and its
-  // uses.
-  const int node_vreg = GetVirtualRegister(node);
+  // Because instructions are selected bottom-up within {current_block_},
+  // EmitIdentity is safe if no call has been emitted later in {current_block_}
+  // and nothing in {node}'s forward IR slice escapes {current_block_} (so no
+  // successor block, Phi, or look-through matcher can consume {node} across a
+  // safepoint).
+  //
+  // This is intentionally conservative in two ways:
+  //  - We bail out whenever any call has already been seen in {current_block_},
+  //    rather than tracking exact per-register safepoint lifetimes; this is
+  //    acceptable because calls are relatively rare and throwing calls already
+  //    terminate the block.
+  //  - We bail out if any transitive IR use escapes {current_block_} (or
+  //    exceeds the small visit budget), even if the escaping value no longer
+  //    depends on {node}'s register; this is acceptable because the main cases
+  //    where EmitIdentity matters for code size (e.g., TaggedIsSmi / map
+  //    checks feeding a Branch or DeoptimizeIf) terminate within the current
+  //    block.
+  if (seen_call_in_block_) return false;
+  int budget = 16;  // Cap the transitive walk to 16.
   auto CheckUse = [&](auto& self, OpIndex use) -> bool {
+    if (--budget < 0) return false;
     if (!InCurrentBlock(use) || Is<PhiOp>(use)) return false;
-    int use_vreg = virtual_registers_[use.id()];
-    if (IsUsed(use) &&
-        (use_vreg == InstructionOperand::kInvalidVirtualRegister ||
-         GetRename(use_vreg) != node_vreg)) {
-      // {use} emitted an instruction consuming {node_vreg}; verify that no
-      // effectful operation (such as a call) lies between {node} and {use}.
-      return GetEffectLevel(use) == current_effect_level_;
-    }
-    // {use} was either covered by a downstream instruction (!IsUsed(use)) or
-    // itself emitted identity (GetRename(use_vreg) == node_vreg), so check its
-    // transitive uses instead.
     for (OpIndex transitive_use : turboshaft_uses(use)) {
       if (!self(self, transitive_use)) return false;
     }
@@ -2137,9 +2244,31 @@ void InstructionSelector::VisitParameter(OpIndex node) {
   const int index = parameter.parameter_index;
   OperandGenerator g(this);
 
+#if V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
+  if (param_instructions_start_ == -1) {
+    // ParameterOps are only present at the beginning of the entry block (and
+    // thus visited last during the reverse iteration in `VisitBlock`).
+    DCHECK_EQ(current_block_->index().id(), 0);
+    param_instructions_start_ = static_cast<int>(instructions_.size());
+  }
+#endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
+
   if (linkage()->GetParameterLocation(index).IsNullRegister()) {
     EmitMoveParamToFPR(node, index);
   } else {
+#if V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
+    // Parameter 0 is the Wasm instance data (or import data) in trusted space,
+    // which uses a different cage base and must not be decompressed.
+    const CallDescriptor* incoming = linkage()->GetIncomingDescriptor();
+    if ((incoming->IsAnyWasmFunctionCall() || incoming->IsWasmImportWrapper() ||
+         incoming->IsWasmCapiFunction()) &&
+        index > 0 &&
+        (parameter.rep == RegisterRepresentation::Tagged() ||
+         parameter.rep == RegisterRepresentation::Compressed())) {
+      params_to_decompress_.push_back({node, index});
+      return;
+    }
+#endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
     InstructionOperand op =
         linkage()->ParameterHasSecondaryLocation(index)
             ? g.DefineAsDualLocation(
@@ -3103,7 +3232,13 @@ void InstructionSelector::VisitNode(OpIndex node) {
       DCHECK_EQ(this->rpo_number(this->block(schedule(), node)).ToInt(), 0);
       MachineType type =
           linkage()->GetParameterType(op.Cast<ParameterOp>().parameter_index);
-      MarkAsRepresentation(type.representation(), node);
+      MachineRepresentation rep = type.representation();
+#if V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
+      if (op.Cast<ParameterOp>().rep == RegisterRepresentation::Compressed()) {
+        rep = MachineRepresentation::kCompressed;
+      }
+#endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
+      MarkAsRepresentation(rep, node);
       return VisitParameter(node);
     }
     case Opcode::kChange: {
@@ -3867,8 +4002,6 @@ void InstructionSelector::VisitNode(OpIndex node) {
 #if V8_ENABLE_WEBASSEMBLY
     case Opcode::kTrapIf:
       return VisitTrapIf(node);
-    case Opcode::kWasmFXArgBuffer:
-      return VisitWasmFXArgBuffer(node);
 #endif  // V8_ENABLE_WEBASSEMBLY
     case Opcode::kCatchBlockBegin:
       MarkAsTagged(node);

@@ -217,15 +217,19 @@ bool ShouldUseMegamorphicAccessBuiltin(FeedbackSource const& source,
   ProcessedFeedback const& feedback =
       broker->GetFeedbackForPropertyAccess(source, mode, name);
 
-  if (feedback.kind() == ProcessedFeedback::kElementAccess) {
-    return feedback.AsElementAccess().transition_groups().empty();
-  } else if (feedback.kind() == ProcessedFeedback::kNamedAccess) {
-    return feedback.AsNamedAccess().maps().empty();
-  } else if (feedback.kind() == ProcessedFeedback::kInsufficient ||
-             feedback.kind() == ProcessedFeedback::kProxy) {
-    return false;
+  switch (feedback.kind()) {
+    case ProcessedFeedback::kElementAccess:
+      return feedback.AsElementAccess().transition_groups().empty();
+    case ProcessedFeedback::kNamedAccess:
+      return feedback.AsNamedAccess().maps().empty();
+    case ProcessedFeedback::kHomomorphicPropertyAccess:
+      return true;
+    case ProcessedFeedback::kInsufficient:
+    case ProcessedFeedback::kProxy:
+      return false;
+    default:
+      UNREACHABLE();
   }
-  UNREACHABLE();
 }
 
 }  // namespace
@@ -525,7 +529,6 @@ void JSGenericLowering::LowerJSDefineKeyedOwnPropertyInLiteral(Node* node) {
   FeedbackParameter const& p = n.Parameters();
   static_assert(JSDefineKeyedOwnPropertyInLiteralNode::FeedbackVectorIndex() ==
                 4);
-  RelaxControls(node);
   node->InsertInput(zone(), 5,
                     jsgraph()->TaggedIndexConstant(p.feedback().index()));
   ReplaceWithRuntimeCall(node, Runtime::kDefineKeyedOwnPropertyInLiteral);
@@ -535,7 +538,6 @@ void JSGenericLowering::LowerJSStoreInArrayLiteral(Node* node) {
   JSStoreInArrayLiteralNode n(node);
   FeedbackParameter const& p = n.Parameters();
   static_assert(JSStoreInArrayLiteralNode::FeedbackVectorIndex() == 3);
-  RelaxControls(node);
   node->InsertInput(zone(), 3,
                     jsgraph()->TaggedIndexConstant(p.feedback().index()));
   ReplaceWithBuiltinCall(node, Builtin::kStoreInArrayLiteralIC);
@@ -684,9 +686,13 @@ void JSGenericLowering::LowerJSCreateClosure(Node* node) {
   static_assert(JSCreateClosureNode::FeedbackCellIndex() == 0);
   node->InsertInput(zone(), 0,
                     jsgraph()->ConstantNoHole(shared_info, broker()));
-  node->RemoveInput(4);  // control
 
-  ReplaceWithBuiltinCall(node, Builtin::kFastNewClosure);
+  // Preserve the control input so the call cannot float above a resumable
+  // loop's SwitchOnGeneratorState where its context input may be undefined.
+  Callable callable =
+      Builtins::CallableFor(isolate(), Builtin::kFastNewClosure);
+  ReplaceWithBuiltinCall(node, callable, FrameStateFlagForCall(node),
+                         Operator::kNoDeopt | Operator::kNoThrow);
 }
 
 void JSGenericLowering::LowerJSCreateFunctionContext(Node* node) {
@@ -777,8 +783,12 @@ void JSGenericLowering::LowerJSCreateEmptyLiteralArray(Node* node) {
   static_assert(JSCreateEmptyLiteralArrayNode::FeedbackVectorIndex() == 0);
   node->InsertInput(zone(), 1,
                     jsgraph()->TaggedIndexConstant(p.feedback().index()));
-  node->RemoveInput(4);  // control
-  ReplaceWithBuiltinCall(node, Builtin::kCreateEmptyArrayLiteral);
+  // Preserve the control input so the call cannot float above a resumable
+  // loop's SwitchOnGeneratorState.
+  Callable callable =
+      Builtins::CallableFor(isolate(), Builtin::kCreateEmptyArrayLiteral);
+  ReplaceWithBuiltinCall(node, callable, FrameStateFlagForCall(node),
+                         Operator::kNoDeopt | Operator::kNoThrow);
 }
 
 void JSGenericLowering::LowerJSCreateArrayFromIterable(Node* node) {
@@ -1180,7 +1190,7 @@ void JSGenericLowering::LowerJSGeneratorRestoreContextNoCell(Node* node) {
   UNREACHABLE();  // Eliminated in typed lowering.
 }
 
-void JSGenericLowering::LowerJSGeneratorRestoreInputOrDebugPos(Node* node) {
+void JSGenericLowering::LowerJSGeneratorRestoreInput(Node* node) {
   UNREACHABLE();  // Eliminated in typed lowering.
 }
 

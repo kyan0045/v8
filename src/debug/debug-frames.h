@@ -18,6 +18,7 @@ namespace internal {
 class JavaScriptFrame;
 class CommonFrame;
 class WasmFrame;
+class DebugInfo;
 
 class V8_EXPORT_PRIVATE FrameInspector {
  public:
@@ -49,14 +50,20 @@ class V8_EXPORT_PRIVATE FrameInspector {
 
   JavaScriptFrame* javascript_frame();
 
-  int inlined_frame_index() const { return inlined_frame_index_; }
+  int inlined_jsframe_index() const {
+    DCHECK(IsJavaScript());
+    return inlined_jsframe_index_;
+  }
 
  private:
   bool ParameterIsShadowedByContextLocal(DirectHandle<ScopeInfo> info,
                                          DirectHandle<String> parameter_name);
 
   CommonFrame* frame_;
+#if V8_ENABLE_WEBASSEMBLY
   int inlined_frame_index_;
+#endif  // V8_ENABLE_WEBASSEMBLY
+  int inlined_jsframe_index_ = 0;
   std::unique_ptr<DeoptimizedFrameInfo> deoptimized_frame_;
   Isolate* isolate_;
   Handle<Script> script_;
@@ -77,13 +84,13 @@ class RedirectActiveFunctions : public ThreadVisitor {
     kUseDebugBytecode,
   };
 
-  RedirectActiveFunctions(Isolate* isolate, Tagged<SharedFunctionInfo> shared,
+  RedirectActiveFunctions(Isolate* isolate, Tagged<DebugInfo> debug_info,
                           Mode mode);
 
   void VisitThread(Isolate* isolate, ThreadLocalTop* top) override;
 
  private:
-  Tagged<SharedFunctionInfo> shared_;
+  Tagged<DebugInfo> debug_info_;
   Mode mode_;
   DISALLOW_GARBAGE_COLLECTION(no_gc_)
 };

@@ -31,8 +31,7 @@ CppGCManaged<wasm::NativeModule>::Ptr Script::wasm_native_module() const {
 }
 
 bool Script::has_wasm_breakpoint_infos() const {
-  return type() == Type::kWasm &&
-         wasm_breakpoint_infos()->ulength().value() > 0;
+  return type() == Type::kWasm && wasm_breakpoint_infos()->length().value() > 0;
 }
 #endif  // V8_ENABLE_WEBASSEMBLY
 
@@ -126,7 +125,7 @@ MaybeHandle<SharedFunctionInfo> Script::FindSharedFunctionInfo(
   // AstTraversalVisitor doesn't recurse properly in the construct which
   // triggers the mismatch.
   CHECK_LT(static_cast<uint32_t>(function_literal_id),
-           script->infos()->ulength().value());
+           script->infos()->length().value());
   Tagged<MaybeObject> shared =
       script->infos()->get(function_literal_id, kAcquireLoad);
   Tagged<HeapObject> heap_object;
@@ -245,7 +244,7 @@ void Script::InitLineEndsInternal(IsolateT* isolate,
 void Script::SetSource(Isolate* isolate, DirectHandle<Script> script,
                        DirectHandle<String> source) {
   script->set_source(*source);
-  if (isolate->NeedsSourcePositions()) {
+  if (isolate->NeedsSourcePositionsAndLineEnds()) {
     InitLineEnds(isolate, script);
   } else if (script->line_ends() ==
              ReadOnlyRoots(isolate).empty_fixed_array()) {
@@ -268,7 +267,7 @@ bool Script::GetPositionInfo(DirectHandle<Script> script, int position,
 #ifdef DEBUG
   if (script->type() == Type::kWasm) {
     DCHECK(script->has_line_ends());
-    DCHECK_EQ(Cast<FixedArray>(script->line_ends())->ulength().value(), 0);
+    DCHECK_EQ(Cast<FixedArray>(script->line_ends())->length().value(), 0);
   }
 #endif  // DEBUG
 #endif  // V8_ENABLE_WEBASSEMBLY
@@ -444,7 +443,7 @@ uint32_t GetLength(const String::LineEndsVector& vector) {
 }
 
 uint32_t GetLength(const Tagged<FixedArray>& array) {
-  return array->ulength().value();
+  return array->length().value();
 }
 
 template <typename LineEndsContainer>
@@ -652,7 +651,7 @@ DirectHandle<String> Script::GetScriptHash(Isolate* isolate,
   std::unique_ptr<char[]> string_val = src_text->ToCString();
   size_t len = strlen(string_val.get());
   uint8_t hash[kSizeOfSha256Digest];
-  SHA256_hash(string_val.get(), len, hash);
+  Sha256Hash(string_val.get(), len, hash);
   FormatBytesToHex(formatted_hash, kSizeOfFormattedSha256Digest, hash,
                    kSizeOfSha256Digest);
   formatted_hash[kSizeOfSha256Digest * 2] = '\0';

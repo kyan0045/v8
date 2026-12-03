@@ -32,6 +32,12 @@ namespace v8::internal::maglev {
 // for any Phi nodes that are used as inputs.
 class RecomputePhiUseHintsProcessor {
  public:
+  // Lowerings in MaglevGraphOptimizer buffer newly created nodes (often
+  // replacing and removing the original node). Visit them in program order so
+  // Phi use representation hints stay accurate (and loop-phi tracking matches
+  // before JumpLoop clears live_loop_phis_).
+  static constexpr bool kVisitInsertedNodes = true;
+
 #define TRACE_PHI_USE_HINTS(x)                                \
   do {                                                        \
     if (V8_UNLIKELY(v8_flags.trace_maglev_phi_untagging)) {   \
@@ -172,11 +178,11 @@ class RecomputePhiUseHintsProcessor {
       if (!input.node()) continue;
       if (Phi* phi = input.node()->TryCast<Phi>()) {
         UseRepresentation use_repr = UseRepresentation::kTagged;
-        if (node->is_conversion()) {
+        if (node->Is<ReturnedValue>()) {
+          use_repr = UseRepresentationFromValue(phi->value_representation());
+        } else if (node->is_conversion()) {
           use_repr = UseRepresentationFromValue(
               node->Cast<ValueNode>()->value_representation());
-        } else if (node->Is<ReturnedValue>()) {
-          use_repr = UseRepresentationFromValue(phi->value_representation());
         } else if (IsTruncatingToInt32(node->opcode())) {
           use_repr = UseRepresentation::kTruncatedInt32;
         } else if (node->Is<NumberToString>()) {
@@ -230,6 +236,34 @@ template <typename NodeT>
 constexpr bool CanBeStoreToNonEscapedObject() {
   return CanBeStoreToNonEscapedObject(NodeBase::opcode_of<NodeT>);
 }
+
+// Deopt checkpoints (CheckpointedJump, JumpLoop) only exist so that phi
+// untagging can attach their frame to the conversions it inserts. Once phi
+// untagging ran, drop them before subsequent post-hoc passes.
+class DeoptCheckpointRemovalProcessor {
+ public:
+  void PreProcessGraph(Graph* graph) {}
+  void PostProcessGraph(Graph* graph) {}
+  BlockProcessResult PreProcessBasicBlock(BasicBlock* block) {
+    return BlockProcessResult::kContinue;
+  }
+  BlockProcessResult PostProcessBasicBlock(BasicBlock* block) {
+    return BlockProcessResult::kContinue;
+  }
+  void PostPhiProcessing() {}
+
+  ProcessResult Process(CheckpointedJump* node, const ProcessingState& state) {
+    node->OverwriteWith<Jump>();
+    return ProcessResult::kRevisit;
+  }
+  ProcessResult Process(JumpLoop* node, const ProcessingState& state) {
+    node->DropDeoptCheckpoint();
+    return ProcessResult::kContinue;
+  }
+  ProcessResult Process(NodeBase* node, const ProcessingState& state) {
+    return ProcessResult::kContinue;
+  }
+};
 
 class AnyUseMarkingProcessor {
  public:
@@ -434,6 +468,9 @@ class DeadNodeSweepingProcessor {
 
   template <typename NodeT>
   ProcessResult Process(NodeT* node, const ProcessingState& state) {
+    if constexpr (NodeT::kProperties.is_deopt_checkpoint()) {
+      DCHECK(!node->properties().is_deopt_checkpoint());
+    }
     if constexpr (CanBeStoreToNonEscapedObject<NodeT>()) {
       if (V8_UNLIKELY(v8_flags.trace_maglev_escape_analysis) &&
           IsSweepableDeadNode(node)) {
@@ -579,7 +616,7 @@ class CommonSubexpressionEliminationProcessor {
     std::array<ValueNode*, NodeT::kInputCount> inputs;
     int i = 0;
     for (ValueNode*& input : inputs) {
-      input = node->input_node(i++)->UnwrapIdentities();
+      input = node->input_node(i++)->UnwrapAliases();
     }
     cse::CanonicalizeCommutative<NodeT>(inputs);
     uint32_t hash = cse::HashNode(node, inputs);
@@ -805,17 +842,17 @@ class BoundsCheckEliminationProcessor {
   void RecordIfSmiSafeIndex(CheckInt32Condition* node) {
     if (node->condition() != AssertCondition::kUnsignedLessThan) return;
     if (!IsSmiBoundedLength(node->input_node(1))) return;
-    current_block_smi_safe_.insert(node->input_node(0)->UnwrapIdentities());
+    current_block_smi_safe_.insert(node->input_node(0)->UnwrapAliases());
   }
 
   bool IsKnownSmiSafe(ValueNode* node) {
-    return current_block_smi_safe_.contains(node->UnwrapIdentities());
+    return current_block_smi_safe_.contains(node->UnwrapAliases());
   }
 
   bool IsSmiBoundedLength(ValueNode* length) {
-    length = length->UnwrapIdentities();
+    length = length->UnwrapAliases();
     while (length->Is<CheckedSmiUntag>() || length->Is<UnsafeSmiUntag>()) {
-      length = length->input_node(0)->UnwrapIdentities();
+      length = length->input_node(0)->UnwrapAliases();
     }
     if (auto* load = length->TryCast<LoadTaggedField>()) {
       return load->is_array_length() == IsArrayLength::kYes &&

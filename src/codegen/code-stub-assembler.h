@@ -176,8 +176,6 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
     return UncheckedCast<Smi>(value);
   }
 
-  TNode<String> TaggedToDirectString(TNode<Object> value, Label* fail);
-
   TNode<HeapObject> TaggedToHeapObject(TNode<Object> value, Label* fail) {
     GotoIf(TaggedIsSmi(value), fail);
     return UncheckedCast<HeapObject>(value);
@@ -1207,15 +1205,6 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
   }
 
 #if V8_ENABLE_WEBASSEMBLY
-  // Returns WasmTrustedInstanceData|Smi.
-  TNode<Union<Smi, WasmTrustedInstanceData>>
-  LoadImportingInstanceDataFromWasmImportData(
-      TNode<WasmImportData> import_data) {
-    return LoadProtectedPointerField<Union<Smi, WasmTrustedInstanceData>>(
-        import_data,
-        offsetof(WasmImportData, protected_importing_instance_data_));
-  }
-
   // Returns WasmImportData or WasmTrustedInstanceData.
   TNode<Union<WasmImportData, WasmTrustedInstanceData>>
   LoadImplicitArgFromWasmInternalFunction(TNode<WasmInternalFunction> object) {
@@ -1787,6 +1776,9 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
   // cell for locals that may be reassigned, undefined otherwise.
   TNode<Object> GetFunctionContextSlotInitialValue(TNode<ScopeInfo> scope_info,
                                                    TNode<IntPtrT> index);
+  // Returns the function name, or SharedFunctionInfo::kNoSharedNameSentinel if
+  // there is none. Mirrors ScopeInfo::FunctionName.
+  TNode<Object> LoadScopeInfoFunctionName(TNode<ScopeInfo> scope_info);
 
   // Context manipulation:
   void StoreContextElementNoWriteBarrier(TNode<Context> context, int slot_index,
@@ -1831,6 +1823,9 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
   // Load the initial map of a JSFunctionWithPrototype.
   TNode<Map> LoadJSFunctionInitialMap(TNode<JSFunction> function,
                                       Label* if_bailout);
+
+  // Load the "name" property of a JSFunction. Mirrors JSFunction::GetName.
+  TNode<String> LoadJSFunctionName(TNode<JSFunction> function);
 
   // Load the "prototype" property of a JSFunctionWithPrototype.
   // If |if_non_instance_prototype| label is provided then the non-instance
@@ -2933,12 +2928,16 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
   TNode<Object> GetContinuationPreservedEmbedderData();
   void SetContinuationPreservedEmbedderData(TNode<Object> value);
 
+#ifdef DEBUG
+  void AssertIsStackOverflowError(TNode<Context> context,
+                                  TNode<Object> exception);
+#endif
+
   // Type checks.
   // Check whether the map is for an object with special properties, such as a
   // JSProxy or an object with interceptors.
   TNode<BoolT> InstanceTypeEqual(TNode<Int32T> instance_type, int type);
   TNode<BoolT> IsNoElementsProtectorCellInvalid();
-  TNode<BoolT> IsMegaDOMProtectorCellInvalid();
   TNode<BoolT> IsArrayIteratorProtectorCellInvalid();
   TNode<BoolT> IsBigIntInstanceType(TNode<Int32T> instance_type);
   TNode<BoolT> IsBigInt(TNode<HeapObject> object);
@@ -3110,7 +3109,6 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
   TNode<BoolT> IsTypedArraySpeciesProtectorCellInvalid();
   TNode<BoolT> IsRegExpSpeciesProtectorCellInvalid();
   TNode<BoolT> IsPromiseSpeciesProtectorCellInvalid();
-  TNode<BoolT> IsNumberStringNotRegexpLikeProtectorCellInvalid();
   TNode<BoolT> IsSetIteratorProtectorCellInvalid();
   TNode<BoolT> IsMapIteratorProtectorCellInvalid();
   TNode<BoolT> IsStringWrapperToPrimitiveProtectorCellInvalid();
@@ -4544,6 +4542,8 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
   // Load the parameter count of a JSDispatchTable entry.
   TNode<Uint16T> LoadParameterCountFromJSDispatchTable(
       TNode<JSDispatchHandleT> dispatch_handle);
+  // Load the parameter count of the incoming JS call's dispatch handle.
+  TNode<Uint16T> GetParameterCountFromDispatchHandle();
 
   TNode<UintPtrT> ComputeJSDispatchTableEntryOffset(
       TNode<JSDispatchHandleT> handle);
@@ -4573,25 +4573,6 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
                       TNode<Object> new_target, TNode<Int32T> arg_count,
                       TNode<JSDispatchHandleT> dispatch_handle,
                       TNode<Uint16T> expected_parameter_count);
-
-  // Indicate that this code must support a dynamic parameter count.
-  //
-  // This is used for builtins that must work on functions with different
-  // parameter counts. In that case, the true JS parameter count is only known
-  // at runtime and must be obtained in order to compute the total number of
-  // arguments (which may include padding arguments). The parameter count is
-  // subsequently available through the corresponding CodeAssembler accessors.
-  // The target function object and the dispatch handle need to be passed in
-  // and are used to obtain the actual parameter count of the called function.
-  //
-  // This should generally be invoked directly at the start of the function.
-  //
-  // TODO(saelo): it would be a bit nicer if this would happen automatically in
-  // the function prologue for functions marked as requiring this (e.g. via the
-  // call descriptor). It's not clear if that's worth the effort though for the
-  // handful of builtins that need this.
-  void SetSupportsDynamicParameterCount(
-      TNode<JSFunction> callee, TNode<JSDispatchHandleT> dispatch_handle);
 
   // Figure out the SFI's code object using its data field.
   // If |data_type_out| is provided, the instance type of the function data will
@@ -4634,10 +4615,6 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
   TNode<BoolT> IsContextPromiseHookEnabled(TNode<Uint32T> flags);
 #endif
   TNode<BoolT> IsIsolatePromiseHookEnabled(TNode<Uint32T> flags);
-  TNode<BoolT> IsAnyPromiseHookEnabled(TNode<Uint32T> flags);
-  TNode<BoolT> IsAnyPromiseHookEnabled() {
-    return IsAnyPromiseHookEnabled(PromiseHookFlags());
-  }
   TNode<BoolT> IsIsolatePromiseHookEnabledOrHasAsyncEventDelegate(
       TNode<Uint32T> flags);
   TNode<BoolT> IsIsolatePromiseHookEnabledOrHasAsyncEventDelegate() {
@@ -4827,6 +4804,7 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
 #endif
   }
 
+  void EmitBuiltinProlog(Builtin builtin_id);
   void PerformStackCheck(TNode<Context> context);
 
   void SetPropertyLength(TNode<Context> context, TNode<JSAny> array,
@@ -5044,11 +5022,6 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
                               TNode<Object> value,
                               TNode<Uint8T> property_details,
                               Label* needs_resize);
-
-  TNode<BoolT> IsMarked(TNode<Object> object);
-
-  void GetMarkBit(TNode<IntPtrT> object, TNode<IntPtrT>* cell,
-                  TNode<IntPtrT>* mask);
 
   TNode<BoolT> IsPageFlagSet(TNode<IntPtrT> object, int mask) {
     TNode<IntPtrT> header = MemoryChunkFromAddress(object);
@@ -5357,17 +5330,12 @@ class ToDirectStringAssembler : public CodeStubAssembler {
   // otherwise.
   TNode<String> ToDirect();
 
-  // Returns a pointer to the beginning of the string data.
-  // Jumps to if_bailout if the external string cannot be unpacked.
-  TNode<RawPtrT> PointerToData(Label* if_bailout) {
-    return TryToSequential(PTR_TO_DATA, if_bailout);
-  }
+  // Returns a pointer to the beginning of the string data. For an uncached
+  // external string, this calls into C++, which does not allocate.
+  TNode<RawPtrT> PointerToData() { return ToSequential(PTR_TO_DATA); }
 
   // Returns a pointer that, offset-wise, looks like a String.
-  // Jumps to if_bailout if the external string cannot be unpacked.
-  TNode<RawPtrT> PointerToString(Label* if_bailout) {
-    return TryToSequential(PTR_TO_STRING, if_bailout);
-  }
+  TNode<RawPtrT> PointerToString() { return ToSequential(PTR_TO_STRING); }
 
   // Jumps to {if_bailout} if the direct string's map changed since the last
   // TryToDirect, i.e. if a GC thinned it or swapped in an external resource.
@@ -5382,7 +5350,7 @@ class ToDirectStringAssembler : public CodeStubAssembler {
   TNode<Word32T> is_external() { return var_is_external_.value(); }
 
  private:
-  TNode<RawPtrT> TryToSequential(StringPointerKind ptr_kind, Label* if_bailout);
+  TNode<RawPtrT> ToSequential(StringPointerKind ptr_kind);
 
   TVariable<String> var_string_;
 #if V8_STATIC_ROOTS_BOOL

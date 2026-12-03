@@ -67,7 +67,7 @@ V8_EXPORT_PRIVATE WasmError ValidateAndSetBuiltinImports(
 V8_EXPORT_PRIVATE
 std::shared_ptr<wasm::WasmWrapperHandle> CompileImportWrapperForTest(
     Isolate* isolate, ImportCallKind kind, const CanonicalSig* sig,
-    int expected_arity, Suspend suspend);
+    uint16_t expected_arity, Suspend suspend);
 
 // Triggered by the WasmCompileLazy builtin.
 void CompileLazy(Isolate*, NativeModule*, int func_index);
@@ -205,11 +205,6 @@ class AsyncCompileJob {
   // execute it.
   template <typename Step, typename... Args>
   void DoSync(Args&&... args);
-
-  // Switches to the compilation step {Step} and executes it immediately if
-  // allowed on the current stack, or starts a foreground task otherwise.
-  template <typename Step, typename... Args>
-  void DoImmediatelyOrDefer(Args&&... args);
 
   // Switches to the compilation step {Step} and starts a background task to
   // execute it.

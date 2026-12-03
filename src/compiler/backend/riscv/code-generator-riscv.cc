@@ -1194,7 +1194,7 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
         pc_offset = __ CallCFunction(func, num_gp_parameters, num_fp_parameters,
                                      set_isolate_data_slots, &return_location);
       }
-      RecordSafepoint(instr->reference_map(), pc_offset);
+      RecordSafepoint(instr, pc_offset);
 
       if (instr->HasCallDescriptorFlag(CallDescriptor::kHasExceptionHandler)) {
         handlers_.push_back({nullptr, pc_offset});
@@ -1255,7 +1255,7 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
       // don't emit code for nops.
       break;
     case kArchPause:
-      __ sync();
+      __ pause();
       break;
     case kArchDeoptimize: {
       DeoptimizationExit* exit =
@@ -2313,7 +2313,13 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
       break;
 #if V8_TARGET_ARCH_RISCV64
     case kRiscvLwu:
-      __ Lwu(i.OutputRegister(), i.MemoryOperand(), trapper);
+      if (AddressingModeField::decode(instr->opcode()) != kMode_None) {
+        __ Lwu(i.OutputRegister(), i.MemoryOperand(), trapper);
+      } else {
+        DCHECK(instr->InputAt(0)->IsStackSlot() ||
+               instr->InputAt(0)->IsFPStackSlot());
+        __ Lwu(i.OutputRegister(), i.ToMemOperand(instr->InputAt(0)));
+      }
       break;
     case kRiscvLd:
       __ Ld(i.OutputRegister(), i.MemoryOperand(), trapper);
@@ -2376,10 +2382,7 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
           __ vl(i.OutputSimd128Register(), src, 0, E8);
         }
       } else {
-        LocationOperand* op = LocationOperand::cast(instr->OutputAt(0));
-        if (op->representation() == MachineRepresentation::kWord32 ||
-            op->representation() == MachineRepresentation::kCompressed ||
-            op->representation() == MachineRepresentation::kCompressedPointer) {
+        if (Is32BitOperand(instr->OutputAt(0))) {
           // Like AssembleMove, use a sign-extending load for 32-bit slots so
           // that the register keeps the riscv64 sign-extension invariant.
           __ Lw(i.OutputRegister(0), MemOperand(fp, offset));
@@ -2869,8 +2872,14 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
     case kRiscvLoadDecompressTagged: {
       CHECK(instr->HasOutput());
       Register result = i.OutputRegister();
-      MemOperand operand = i.MemoryOperand();
-      __ DecompressTagged(result, operand, trapper);
+      if (AddressingModeField::decode(instr->opcode()) != kMode_None) {
+        MemOperand operand = i.MemoryOperand();
+        __ DecompressTagged(result, operand, trapper);
+      } else if (instr->InputAt(0)->IsRegister()) {
+        __ DecompressTagged(result, i.InputRegister(0));
+      } else {
+        __ DecompressTagged(result, i.ToMemOperand(instr->InputAt(0)));
+      }
       break;
     }
     case kRiscvLoadDecodeSandboxedPointer: {
@@ -2902,7 +2911,7 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
       __ AtomicStoreTaggedField(i.InputOrZeroRegister(0), mem, trapper);
       break;
     }
-    case kRiscvLoadDecompressTrapping: {
+    case kRiscvLoadDecompressProtected: {
       __ DecompressProtected(i.OutputRegister(), i.MemoryOperand(), trapper);
       break;
     }
@@ -5789,20 +5798,24 @@ void CodeGenerator::MoveToTempLocation(InstructionOperand* source,
   // resolve the move cycle. Re-include them immediately afterwards as they
   // might be needed for the move to the temp location.
   temps.Exclude(move_cycle_.scratch_regs);
-  if (!IsFloatingPoint(rep)) {
-    if (temps.CanAcquire()) {
-      Register scratch = move_cycle_.temps->Acquire();
-      move_cycle_.scratch_reg.emplace(scratch);
+  if (IsFloatingPoint(rep)) {
+    if (!move_cycle_.scratch_fp_regs.has(kScratchDoubleReg)) {
+      move_cycle_.scratch_fp_reg.emplace(kScratchDoubleReg);
     }
+  } else if (temps.CanAcquire()) {
+    Register scratch = move_cycle_.temps->Acquire();
+    move_cycle_.scratch_reg.emplace(scratch);
   }
 
   temps.Include(move_cycle_.scratch_regs);
 
   if (move_cycle_.scratch_reg.has_value()) {
-    // A scratch register is available for this rep.
-    // auto& scratch_reg = *move_cycle_.scratch_reg;
     AllocatedOperand scratch(LocationOperand::REGISTER, rep,
                              move_cycle_.scratch_reg->code());
+    AssembleMove(source, &scratch);
+  } else if (move_cycle_.scratch_fp_reg.has_value()) {
+    AllocatedOperand scratch(LocationOperand::REGISTER, rep,
+                             move_cycle_.scratch_fp_reg->code());
     AssembleMove(source, &scratch);
   } else {
     // The scratch registers are blocked by pending moves. Use the stack
@@ -5814,9 +5827,12 @@ void CodeGenerator::MoveToTempLocation(InstructionOperand* source,
 void CodeGenerator::MoveTempLocationTo(InstructionOperand* dest,
                                        MachineRepresentation rep) {
   if (move_cycle_.scratch_reg.has_value()) {
-    // auto& scratch_reg = *move_cycle_.scratch_reg;
     AllocatedOperand scratch(LocationOperand::REGISTER, rep,
                              move_cycle_.scratch_reg->code());
+    AssembleMove(&scratch, dest);
+  } else if (move_cycle_.scratch_fp_reg.has_value()) {
+    AllocatedOperand scratch(LocationOperand::REGISTER, rep,
+                             move_cycle_.scratch_fp_reg->code());
     AssembleMove(&scratch, dest);
   } else {
     Pop(dest, rep);
@@ -5833,6 +5849,8 @@ void CodeGenerator::SetPendingMove(MoveOperands* move) {
   if (src->IsConstant() && dst->IsFPLocationOperand()) {
     Register temp = temps.Acquire();
     move_cycle_.scratch_regs.set(temp);
+  } else if (src->IsFPStackSlot() && dst->IsFPStackSlot()) {
+    move_cycle_.scratch_fp_regs.set(kScratchDoubleReg);
   } else if (src->IsAnyStackSlot() || dst->IsAnyStackSlot()) {
     RiscvOperandConverter g(this, nullptr);
     bool src_need_scratch = false;
@@ -5857,13 +5875,6 @@ void CodeGenerator::SetPendingMove(MoveOperands* move) {
 }
 
 namespace {
-bool Is32BitOperand(InstructionOperand* operand) {
-  DCHECK(operand->IsStackSlot() || operand->IsRegister());
-  MachineRepresentation mr = LocationOperand::cast(operand)->representation();
-  return mr == MachineRepresentation::kWord32 ||
-         mr == MachineRepresentation::kCompressed ||
-         mr == MachineRepresentation::kCompressedPointer;
-}
 
 // When we need only 32 bits, move only 32 bits, otherwise the destination
 // register' upper 32 bits may contain dirty data.

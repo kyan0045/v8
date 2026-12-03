@@ -542,6 +542,35 @@ void MacroAssembler::RotateInsertSelectBits(Register dst, Register src,
     risbg(dst, src, startBit, endBit, shiftAmt);
 }
 
+void MacroAssembler::RotateLeft(Register dst, Register src, Register shiftReg,
+                                const Operand& shiftAmt) {
+  rllg(dst, src, shiftReg, shiftAmt);
+}
+
+void MacroAssembler::RotateLeft(Register dst, Register src,
+                                const Operand& shiftAmt) {
+  RotateLeft(dst, src, r0, shiftAmt);
+}
+
+void MacroAssembler::RotateRight(Register dst, Register src, Register shiftReg,
+                                 const Operand& shiftAmt) {
+  if (shiftReg == r0) {
+    RotateLeft(dst, src, r0, Operand(64 - shiftAmt.immediate()));
+    return;
+  }
+
+  // Rotate right by (reg + imm) = rotate left by (-reg - imm).
+  UseScratchRegisterScope temps(this);
+  Register scratch = temps.Acquire();
+  lcgr(scratch, shiftReg);
+  RotateLeft(dst, src, scratch, Operand(-shiftAmt.immediate()));
+}
+
+void MacroAssembler::RotateRight(Register dst, Register src,
+                                 const Operand& shiftAmt) {
+  RotateRight(dst, src, r0, shiftAmt);
+}
+
 void MacroAssembler::BranchRelativeOnIdxHighP(Register dst, Register inc,
                                               Label* L) {
   brxhg(dst, inc, L);
@@ -579,6 +608,8 @@ void MacroAssembler::PushArray(Register array, Register size, Register scratch,
 }
 
 void MacroAssembler::MultiPush(RegList regs, Register location) {
+  if (regs.is_empty()) return;
+
   int16_t num_to_push = regs.Count();
   int16_t stack_offset = num_to_push * kSystemPointerSize;
 
@@ -592,6 +623,8 @@ void MacroAssembler::MultiPush(RegList regs, Register location) {
 }
 
 void MacroAssembler::MultiPop(RegList regs, Register location) {
+  if (regs.is_empty()) return;
+
   int16_t stack_offset = 0;
 
   for (int16_t i = 0; i < Register::kNumRegisters; i++) {
@@ -604,6 +637,8 @@ void MacroAssembler::MultiPop(RegList regs, Register location) {
 }
 
 void MacroAssembler::MultiPushDoubles(DoubleRegList dregs, Register location) {
+  if (dregs.is_empty()) return;
+
   int16_t num_to_push = dregs.Count();
   int16_t stack_offset = num_to_push * kDoubleSize;
 
@@ -619,6 +654,8 @@ void MacroAssembler::MultiPushDoubles(DoubleRegList dregs, Register location) {
 
 void MacroAssembler::MultiPushV128(DoubleRegList dregs, Register scratch,
                                    Register location) {
+  if (dregs.is_empty()) return;
+
   int16_t num_to_push = dregs.Count();
   int16_t stack_offset = num_to_push * kSimd128Size;
 
@@ -633,6 +670,8 @@ void MacroAssembler::MultiPushV128(DoubleRegList dregs, Register scratch,
 }
 
 void MacroAssembler::MultiPopDoubles(DoubleRegList dregs, Register location) {
+  if (dregs.is_empty()) return;
+
   int16_t stack_offset = 0;
 
   for (int16_t i = 0; i < DoubleRegister::kNumRegisters; i++) {
@@ -647,6 +686,8 @@ void MacroAssembler::MultiPopDoubles(DoubleRegList dregs, Register location) {
 
 void MacroAssembler::MultiPopV128(DoubleRegList dregs, Register scratch,
                                   Register location) {
+  if (dregs.is_empty()) return;
+
   int16_t stack_offset = 0;
 
   for (int16_t i = 0; i < Simd128Register::kNumRegisters; i++) {
@@ -2505,6 +2546,16 @@ void MacroAssembler::CheckPageFlag(
   if (cc == eq) {
     beq(condition_met);
   }
+}
+
+void MacroAssembler::JumpIfMarking(Label* is_marking) {
+  DCHECK(root_array_available());
+  UseScratchRegisterScope temps(this);
+  Register scratch = temps.Acquire();
+  LoadU8(scratch,
+         MemOperand(kRootRegister, IsolateData::is_marking_flag_offset()));
+  CmpU64(scratch, Operand(0));
+  bne(is_marking);
 }
 
 Register GetRegisterThatIsNotOneOf(Register reg1, Register reg2, Register reg3,
@@ -4493,26 +4544,35 @@ void MacroAssembler::Popcnt32(Register dst, Register src) {
   DCHECK(src != r0);
   DCHECK(dst != r0);
 
-  popcnt(dst, src);
-  ShiftRightU32(r0, dst, Operand(16));
-  ar(dst, r0);
-  ShiftRightU32(r0, dst, Operand(8));
-  ar(dst, r0);
-  llgcr(dst, dst);
+  if (CpuFeatures::IsSupported(MISC_INSTR_EXT3)) {
+    LoadU32(dst, src);
+    popcnt(Condition(8), dst, dst);
+  } else {
+    popcnt(Condition(0), dst, src);
+    ShiftRightU32(r0, dst, Operand(16));
+    ar(dst, r0);
+    ShiftRightU32(r0, dst, Operand(8));
+    ar(dst, r0);
+    llgcr(dst, dst);
+  }
 }
 
 void MacroAssembler::Popcnt64(Register dst, Register src) {
   DCHECK(src != r0);
   DCHECK(dst != r0);
 
-  popcnt(dst, src);
-  ShiftRightU64(r0, dst, Operand(32));
-  AddS64(dst, r0);
-  ShiftRightU64(r0, dst, Operand(16));
-  AddS64(dst, r0);
-  ShiftRightU64(r0, dst, Operand(8));
-  AddS64(dst, r0);
-  LoadU8(dst, dst);
+  if (CpuFeatures::IsSupported(MISC_INSTR_EXT3)) {
+    popcnt(Condition(8), dst, src);
+  } else {
+    popcnt(Condition(0), dst, src);
+    ShiftRightU64(r0, dst, Operand(32));
+    AddS64(dst, r0);
+    ShiftRightU64(r0, dst, Operand(16));
+    AddS64(dst, r0);
+    ShiftRightU64(r0, dst, Operand(8));
+    AddS64(dst, r0);
+    LoadU8(dst, dst);
+  }
 }
 
 void MacroAssembler::SwapP(Register src, Register dst, Register scratch) {
@@ -4564,16 +4624,12 @@ void MacroAssembler::SwapFloat32(DoubleRegister src, MemOperand dst,
 
 void MacroAssembler::SwapFloat32(MemOperand src, MemOperand dst,
                                  DoubleRegister scratch) {
-  // push d0, to be used as scratch
-  lay(sp, MemOperand(sp, -kDoubleSize));
-  StoreF64(d0, MemOperand(sp));
+  DCHECK(!AreAliased(scratch, kDoubleRegZero));
   LoadF32(scratch, src);
-  LoadF32(d0, dst);
+  LoadF32(kDoubleRegZero, dst);
   StoreF32(scratch, dst);
-  StoreF32(d0, src);
-  // restore d0
-  LoadF64(d0, MemOperand(sp));
-  lay(sp, MemOperand(sp, kDoubleSize));
+  StoreF32(kDoubleRegZero, src);
+  lzdr(kDoubleRegZero);
 }
 
 void MacroAssembler::SwapDouble(DoubleRegister src, DoubleRegister dst,
@@ -4595,16 +4651,12 @@ void MacroAssembler::SwapDouble(DoubleRegister src, MemOperand dst,
 
 void MacroAssembler::SwapDouble(MemOperand src, MemOperand dst,
                                 DoubleRegister scratch) {
-  // push d0, to be used as scratch
-  lay(sp, MemOperand(sp, -kDoubleSize));
-  StoreF64(d0, MemOperand(sp));
+  DCHECK(!AreAliased(scratch, kDoubleRegZero));
   LoadF64(scratch, src);
-  LoadF64(d0, dst);
+  LoadF64(kDoubleRegZero, dst);
   StoreF64(scratch, dst);
-  StoreF64(d0, src);
-  // restore d0
-  LoadF64(d0, MemOperand(sp));
-  lay(sp, MemOperand(sp, kDoubleSize));
+  StoreF64(kDoubleRegZero, src);
+  lzdr(kDoubleRegZero);
 }
 
 void MacroAssembler::SwapSimd128(Simd128Register src, Simd128Register dst,
@@ -4625,16 +4677,13 @@ void MacroAssembler::SwapSimd128(Simd128Register src, MemOperand dst,
 
 void MacroAssembler::SwapSimd128(MemOperand src, MemOperand dst,
                                  Simd128Register scratch) {
-  // push d0, to be used as scratch
-  lay(sp, MemOperand(sp, -kSimd128Size));
-  StoreV128(d0, MemOperand(sp), ip);
+  DCHECK(!AreAliased(scratch, kDoubleRegZero));
   LoadV128(scratch, src, ip);
-  LoadV128(d0, dst, ip);
+  LoadV128(kDoubleRegZero, dst, ip);
   StoreV128(scratch, dst, ip);
-  StoreV128(d0, src, ip);
-  // restore d0
-  LoadV128(d0, MemOperand(sp), ip);
-  lay(sp, MemOperand(sp, kSimd128Size));
+  StoreV128(kDoubleRegZero, src, ip);
+  vx(kDoubleRegZero, kDoubleRegZero, kDoubleRegZero, Condition(0), Condition(0),
+     Condition(0));
 }
 
 void MacroAssembler::ComputeCodeStartAddress(Register dst) {

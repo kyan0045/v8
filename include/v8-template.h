@@ -33,6 +33,7 @@ class Signature;
   F(ArrayPrototype, initial_array_prototype)                  \
   F(AsyncIteratorPrototype, initial_async_iterator_prototype) \
   F(ErrorPrototype, initial_error_prototype)                  \
+  F(GlobalQueueMicrotask, global_queue_microtask_fun)         \
   F(IteratorPrototype, initial_iterator_prototype)            \
   F(MapIteratorPrototype, initial_map_iterator_prototype)     \
   F(ObjProto_valueOf, object_value_of_function)               \
@@ -57,7 +58,7 @@ class V8_EXPORT Template : public Data {
   void Set(Local<Name> name, Local<Data> value,
            PropertyAttribute attributes = None);
   void SetPrivate(Local<Private> name, Local<Data> value);
-  V8_DEPRECATE_SOON("Use the 2-parameter version without PropertyAttribute.")
+  V8_DEPRECATED("Use the 2-parameter version without PropertyAttribute.")
   void SetPrivate(Local<Private> name, Local<Data> value,
                   PropertyAttribute attributes);
   V8_INLINE void Set(Isolate* isolate, const char* name, Local<Data> value,

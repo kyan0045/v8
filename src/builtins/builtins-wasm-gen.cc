@@ -257,6 +257,38 @@ TNode<BoolT> WasmBuiltinsAssembler::InSharedSpace(TNode<HeapObject> object) {
   return IsPageFlagSet(address, MemoryChunk::kInSharedHeap);
 }
 
+TNode<Object> WasmBuiltinsAssembler::LoadWasmRefFromSlot(
+    TNode<Object> object, TNode<IntPtrT> offset) {
+  TNode<IntPtrT> untagged_offset =
+      IntPtrSub(offset, IntPtrConstant(kHeapObjectTag));
+#if V8_ENABLE_SANDBOX
+  return CAST(
+      LoadFromObject(MachineType::AnyTagged(), object, untagged_offset));
+#else
+  return BitcastWordToTagged(UncheckedCast<IntPtrT>(
+      LoadFromObject(MachineType::IntPtr(), object, untagged_offset)));
+#endif
+}
+
+// Emit a branchless conditional move when supported so neither same-instance
+// nor cross-instance CallIndirectIC hits take a branch here. Bitcasting the
+// tagged values through WordT is GC-safe because WordSelect has no safepoints
+// (and cross_instance_symbol is an immortal read-only root).
+TNode<Object> WasmBuiltinsAssembler::SelectCallIndirectTarget(
+    TNode<BoolT> is_same_instance, TNode<Smi> same_instance_target,
+    TNode<Symbol> cross_instance_symbol) {
+  if (IsWordSelectSupported()) {
+    TNode<WordT> selected =
+        WordSelect(is_same_instance,
+                   BitcastTaggedToWordForTagAndSmiBits(same_instance_target),
+                   BitcastTaggedToWord(cross_instance_symbol));
+    return BitcastWordToTagged(selected);
+  } else {
+    return SelectConstant<Object>(is_same_instance, same_instance_target,
+                                  cross_instance_symbol);
+  }
+}
+
 // Wasm uses private symbols (e.g. wasm_exception_tag_symbol) to stamp certain
 // objects. This builtin checks for presence of such symbols; it is a
 // specialization of "GetOwnProperty" behavior: if the object is not a plain

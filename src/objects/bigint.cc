@@ -324,14 +324,16 @@ void MutableBigInt::CanonicalizeSlow(Tagged<MutableBigInt> result,
   }
   uint32_t to_trim = old_length - new_length;
   if (to_trim != 0) {
-    Heap* heap = Isolate::Current()->heap();
-    if (!HeapLayout::InAnyLargeSpace(result)) {
-      uint32_t old_size =
-          ALIGN_TO_ALLOCATION_ALIGNMENT(BigInt::SizeFor(old_length));
+    uint32_t old_size =
+        ALIGN_TO_ALLOCATION_ALIGNMENT(BigInt::SizeFor(old_length));
+    // Freshly allocated (never trimmed before), so size determines space.
+    DCHECK_EQ(old_size <= static_cast<uint32_t>(kMaxRegularHeapObjectSize),
+              !TrustedHeapLayout::InAnyLargeSpace(Isolate::Current(), result));
+    if (old_size <= static_cast<uint32_t>(kMaxRegularHeapObjectSize)) {
       uint32_t new_size =
           ALIGN_TO_ALLOCATION_ALIGNMENT(BigInt::SizeFor(new_length));
-      heap->NotifyObjectSizeChange(result, old_size, new_size,
-                                   ClearRecordedSlots{false});
+      Isolate::Current()->heap()->NotifyObjectSizeChange(
+          result, old_size, new_size, ClearRecordedSlots{false});
     }
     result->set_length(new_length, kReleaseStore);
 
@@ -889,7 +891,10 @@ void RightTrimString(Isolate* isolate, DirectHandle<SeqOneByteString> string,
       ALIGN_TO_ALLOCATION_ALIGNMENT(SeqOneByteString::SizeFor(chars_allocated));
   int needed_size =
       ALIGN_TO_ALLOCATION_ALIGNMENT(SeqOneByteString::SizeFor(chars_written));
-  if (needed_size < string_size && !HeapLayout::InAnyLargeSpace(*string)) {
+  // Freshly allocated (never trimmed before), so size determines space.
+  DCHECK_EQ(string_size <= kMaxRegularHeapObjectSize,
+            !TrustedHeapLayout::InAnyLargeSpace(isolate, *string));
+  if (needed_size < string_size && string_size <= kMaxRegularHeapObjectSize) {
     isolate->heap()->NotifyObjectSizeChange(*string, string_size, needed_size,
                                             ClearRecordedSlots{false});
   }
@@ -1605,6 +1610,27 @@ void MutableBigInt_AbsoluteSubAndCanonicalize(Address result_addr,
   MutableBigInt::Canonicalize(result, R.len(), top_digit);
 }
 
+namespace {
+
+// Out of line, with the digits passed by value: {Processor::MultiplyLarge}
+// takes them by reference, which would force them onto the stack in the
+// caller's fast path as well.
+V8_NOINLINE int32_t MultiplyLargeAndCanonicalize(Isolate* isolate,
+                                                 Tagged<MutableBigInt> result,
+                                                 bigint::RWDigits Z,
+                                                 bigint::Digits X,
+                                                 bigint::Digits Y) {
+  bigint::Status status = isolate->bigint_processor()->MultiplyLarge(Z, X, Y);
+  if (status == bigint::Status::kInterrupted) {
+    return 1;
+  }
+
+  MutableBigInt::Canonicalize(result, Z.len(), Z.msd());
+  return 0;
+}
+
+}  // namespace
+
 // Returns 0 if it succeeded to obtain the result of multiplication.
 // Returns 1 if the computation is interrupted.
 int32_t MutableBigInt_AbsoluteMulAndCanonicalize(Address result_addr,
@@ -1626,14 +1652,7 @@ int32_t MutableBigInt_AbsoluteMulAndCanonicalize(Address result_addr,
   }
 
   Isolate* isolate = reinterpret_cast<Isolate*>(isolate_addr);
-
-  bigint::Status status = isolate->bigint_processor()->MultiplyLarge(Z, X, Y);
-  if (status == bigint::Status::kInterrupted) {
-    return 1;
-  }
-
-  MutableBigInt::Canonicalize(result, Z.len(), Z.msd());
-  return 0;
+  return MultiplyLargeAndCanonicalize(isolate, result, Z, X, Y);
 }
 
 int32_t MutableBigInt_AbsoluteDivAndCanonicalize(Address result_addr,
@@ -1683,7 +1702,8 @@ int32_t MutableBigInt_AbsoluteModAndCanonicalize(Address result_addr,
   if (y == heap->cached_bigint_divisor()) [[likely]] {
     bigint::Digits X = x->digits();
     bigint::Processor* processor = isolate->bigint_processor();
-    if (X.len() <= 2 * processor->GetCachedDivisor().len()) [[likely]] {
+    uint32_t cached_len = processor->GetCachedDivisor().len();
+    if (X.len() - cached_len <= cached_len) [[likely]] {
       bigint::RWDigits Z = result->rw_digits();
       bigint::digit_t top_digit = processor->CachedMod(Z, X);
       MutableBigInt::Canonicalize(result, Z.len(), top_digit);

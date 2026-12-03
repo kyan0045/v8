@@ -350,6 +350,58 @@ void Int32MultiplyOverflownBits::GenerateCode(MaglevAssembler* masm,
   __ Lsr(out, out, 32);
 }
 
+void Int32Min::SetValueLocationConstraints() {
+  UseRegister(LeftInput());
+  if (auto right_const = TryGetInt32ConstantInput(kRightIndex);
+      right_const && *right_const == 0) {
+    UseAny(RightInput());
+  } else {
+    UseRegister(RightInput());
+  }
+  DefineAsRegister(this);
+}
+
+void Int32Min::GenerateCode(MaglevAssembler* masm,
+                            const ProcessingState& state) {
+  Register left = ToRegister(LeftInput()).W();
+  Register out = ToRegister(result()).W();
+  if (!RightInput().operand().IsRegister()) {
+    DCHECK_EQ(*TryGetInt32ConstantInput(kRightIndex), 0);
+    __ Cmp(left, 0);
+    __ Csel(out, left, wzr, lt);
+  } else {
+    Register right = ToRegister(RightInput()).W();
+    __ Cmp(left, right);
+    __ Csel(out, left, right, lt);
+  }
+}
+
+void Int32Max::SetValueLocationConstraints() {
+  UseRegister(LeftInput());
+  if (auto right_const = TryGetInt32ConstantInput(kRightIndex);
+      right_const && *right_const == 0) {
+    UseAny(RightInput());
+  } else {
+    UseRegister(RightInput());
+  }
+  DefineAsRegister(this);
+}
+
+void Int32Max::GenerateCode(MaglevAssembler* masm,
+                            const ProcessingState& state) {
+  Register left = ToRegister(LeftInput()).W();
+  Register out = ToRegister(result()).W();
+  if (!RightInput().operand().IsRegister()) {
+    DCHECK_EQ(*TryGetInt32ConstantInput(kRightIndex), 0);
+    __ Cmp(left, 0);
+    __ Csel(out, left, wzr, gt);
+  } else {
+    Register right = ToRegister(RightInput()).W();
+    __ Cmp(left, right);
+    __ Csel(out, left, right, gt);
+  }
+}
+
 void Int32Divide::SetValueLocationConstraints() {
   UseRegister(LeftInput());
   UseRegister(RightInput());
@@ -550,10 +602,6 @@ void Int32ModulusWithOverflow::SetValueLocationConstraints() {
 }
 void Int32ModulusWithOverflow::GenerateCode(MaglevAssembler* masm,
                                             const ProcessingState& state) {
-  // If AreAliased(lhs, rhs):
-  //   deopt if lhs < 0  // Minus zero.
-  //   0
-  //
   // Using same algorithm as in MachineLoweringReducer:
   //   if rhs <= 0 then
   //     rhs = -rhs
@@ -577,17 +625,8 @@ void Int32ModulusWithOverflow::GenerateCode(MaglevAssembler* masm,
   static constexpr DeoptimizeReason deopt_reason =
       DeoptimizeReason::kDivisionByZero;
 
-  if (lhs == rhs) {
-    // For the modulus algorithm described above, lhs and rhs must not alias
-    // each other.
-    // TODO(victorgomes): This ideally should be kMinusZero, but Maglev only
-    // allows one deopt reason per IR.
-    __ RecordComment("-- Jump to eager deopt");
-    __ Tbnz(lhs, lhs.SizeInBits() - 1, __ GetDeoptLabel(this, deopt_reason));
-    __ Move(ToRegister(result()), 0);
-    return;
-  }
-
+  // For the modulus algorithm described above, lhs and rhs must not alias
+  // each other.
   DCHECK(!AreAliased(lhs, rhs));
 
   ZoneLabelRef done(masm);
@@ -1023,7 +1062,7 @@ void UnsafeFloat64ToHoleyFloat64::GenerateCode(MaglevAssembler* masm,
 
 namespace {
 
-enum class ReduceInterruptBudgetType { kLoop, kReturn };
+enum class ReduceInterruptBudgetType { kLoop, kEntry };
 
 void HandleInterruptsAndTiering(MaglevAssembler* masm, ZoneLabelRef done,
                                 Node* node, ReduceInterruptBudgetType type,
@@ -1051,7 +1090,7 @@ void HandleInterruptsAndTiering(MaglevAssembler* masm, ZoneLabelRef done,
     __ CallRuntime(Runtime::kBytecodeBudgetLoopInterrupt_Maglev, 2);
     save_register_state.DefineSafepointWithLazyDeopt(node->lazy_deopt_info());
   } else {
-    DCHECK_EQ(type, ReduceInterruptBudgetType::kReturn);
+    DCHECK_EQ(type, ReduceInterruptBudgetType::kEntry);
     SaveRegisterStateForCall save_register_state(masm,
                                                  node->register_snapshot());
     Register function = scratch0;
@@ -1097,15 +1136,15 @@ void ReduceInterruptBudgetForLoop::GenerateCode(MaglevAssembler* masm,
   }
 }
 
-int ReduceInterruptBudgetForReturn::MaxCallStackArgs() const { return 1; }
-void ReduceInterruptBudgetForReturn::SetValueLocationConstraints() {
+int ReduceInterruptBudgetForEntry::MaxCallStackArgs() const { return 1; }
+void ReduceInterruptBudgetForEntry::SetValueLocationConstraints() {
   UseRegister(FeedbackCellInput());
   set_temporaries_needed(1);
 }
-void ReduceInterruptBudgetForReturn::GenerateCode(
-    MaglevAssembler* masm, const ProcessingState& state) {
+void ReduceInterruptBudgetForEntry::GenerateCode(MaglevAssembler* masm,
+                                                 const ProcessingState& state) {
   GenerateReduceInterruptBudget(masm, this, ToRegister(FeedbackCellInput()),
-                                ReduceInterruptBudgetType::kReturn, amount());
+                                ReduceInterruptBudgetType::kEntry, amount());
 }
 
 // ---

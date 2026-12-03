@@ -222,6 +222,7 @@ void LateLoadEliminationAnalyzer::ProcessBlock(const Block& block,
       case Opcode::kFrameState:
       case Opcode::kDeoptimizeIf:
       case Opcode::kComparison:
+      case Opcode::kCheckMaglevType:
 #ifdef V8_ENABLE_WEBASSEMBLY
       case Opcode::kTrapIf:
       case Opcode::kWasmTrap:
@@ -245,17 +246,22 @@ void LateLoadEliminationAnalyzer::ProcessBlock(const Block& block,
       case Opcode::kAtomicRMW:
         ProcessAtomicRMW(op_idx, op.Cast<AtomicRMWOp>());
         break;
+      case Opcode::kAtomicWord32Pair:
+      case Opcode::kMemoryBarrier:
+#if V8_ENABLE_WEBASSEMBLY
+        if (v8_flags.wasm_shared) {
+          TRACE(">> AtomicWord32Pair/MemoryBarrier, invalidating whole memory");
+          memory_.InvalidateEverything();
+        }
+#endif  // V8_ENABLE_WEBASSEMBLY
+        break;
 
       case Opcode::kCatchBlockBegin:
-        // Throwing ops handle their own side effects, and Debug::OnException
-        // lazy-deoptimizes optimized JS frames / skips pausing on optimized
-        // Wasm frames. CatchBlockBeginOp has `can_allocate`, so string maps
-        // are still invalidated below.
+        ProcessCatchBlockBegin(op_idx);
+        break;
       case Opcode::kRetain:
       case Opcode::kDidntThrow:
       case Opcode::kCheckException:
-      case Opcode::kAtomicWord32Pair:
-      case Opcode::kMemoryBarrier:
 #ifdef V8_ENABLE_SANDBOX_HARDWARE_SUPPORT
       case Opcode::kSwitchSandboxMode:
 #endif
@@ -272,7 +278,6 @@ void LateLoadEliminationAnalyzer::ProcessBlock(const Block& block,
       case Opcode::kMemoryCopy:
       case Opcode::kMemoryFill:
       case Opcode::kWasmIncCoverageCounter:
-      case Opcode::kWasmFXArgBuffer:
 #endif  // V8_ENABLE_WEBASSEMBLY
         // We explicitly break for those operations that have can_write effects
         // but don't actually write, or cannot interfere with load elimination.
@@ -381,15 +386,20 @@ void LateLoadEliminationAnalyzer::ProcessLoad(OpIndex op_idx,
   // all loads need to be revisited during processing.
   int32_truncated_loads_[op_idx];
 
-  if (OpIndex existing = memory_.Find(load); existing.valid()) {
-    const Operation& replacement = graph_.Get(existing);
+  if (MemorySlotValue existing = memory_.Find(load); existing.valid()) {
+    const Operation& replacement = graph_.Get(existing.value());
     DCHECK_EQ(replacement.outputs_rep().size(), 1);
     DCHECK_EQ(load.outputs_rep().size(), 1);
-    TRACE(">> Found potential replacement at offset " << existing);
+    TRACE(">> Found potential replacement at offset " << existing.value());
     if (RepIsCompatible(replacement.outputs_rep()[0], load.outputs_rep()[0],
                         load.loaded_rep)) {
       TRACE(">>> Confirming replacement");
-      replacements_[op_idx] = Replacement::LoadElimination(existing);
+      if (load.kind.is_immutable && !existing.is_immutable()) {
+        // Promote a live mutable entry (e.g. from an initializing store) to
+        // immutable in the current snapshot so it survives subsequent calls.
+        memory_.Insert(load, existing.value());
+      }
+      replacements_[op_idx] = Replacement::LoadElimination(existing.value());
       return;
     } else {
       TRACE(">>> Replacement has wrong representation: "
@@ -427,15 +437,18 @@ void LateLoadEliminationAnalyzer::ProcessTrustedLoad(
   // all loads need to be revisited during processing.
   int32_truncated_loads_[op_idx];
 
-  if (OpIndex existing = memory_.Find(load); existing.valid()) {
-    const Operation& replacement = graph_.Get(existing);
+  if (MemorySlotValue existing = memory_.Find(load); existing.valid()) {
+    const Operation& replacement = graph_.Get(existing.value());
     USE(replacement);
     // All trusted loads have the same representation and they can't alias with
     // any other loads.
     DCHECK(replacement.Is<LoadTrustedPointerOp>());
     DCHECK_EQ(replacement.outputs_rep(), load.outputs_rep());
-    TRACE(">> Found replacement at offset " << existing);
-    replacements_[op_idx] = Replacement::LoadElimination(existing);
+    TRACE(">> Found replacement at offset " << existing.value());
+    if (load.kind.is_immutable && !existing.is_immutable()) {
+      memory_.Insert(load, existing.value());
+    }
+    replacements_[op_idx] = Replacement::LoadElimination(existing.value());
     return;
   }
   // Reset the replacement of {op_idx} to Invalid, in case a previous visit of a
@@ -582,23 +595,18 @@ void LateLoadEliminationAnalyzer::ProcessCall(OpIndex op_idx,
   }
 #endif
 
-  // Some builtins do not create aliases and do not invalidate existing
-  // memory, and some even return fresh objects. For such cases, we don't
-  // invalidate the state, and record the non-alias if any.
+  // Some builtins create fresh non-aliasing objects.
   auto builtin_id = TryGetBuiltinId(callee.TryCast<ConstantOp>(), broker_);
   if (builtin_id) {
     switch (*builtin_id) {
       case Builtin::kCreateShallowObjectLiteral:
-        // This builtin creates a fresh non-aliasing object.
         non_aliasing_objects_.Set(op_idx, true);
-        return;
+        break;
       default:
         break;
     }
   }
 
-  // Not a builtin call, or not a builtin that we know doesn't invalidate
-  // memory.
   InvalidateAllNonAliasingInputs(op);
 
   // Keep in mind that "can_write" really means "can write to already allocated
@@ -697,6 +705,30 @@ void LateLoadEliminationAnalyzer::ProcessAssumeMap(
   OpIndex object = memory_.ResolveBase(assume_map.heap_object());
   object_maps_.Set(object, CombineMinMax(object_maps_.Get(object),
                                          ComputeMinMaxHash(assume_map.maps)));
+}
+
+void LateLoadEliminationAnalyzer::ProcessCatchBlockBegin(OpIndex op_idx) {
+  TRACE("> ProcessCatchBlockBegin(" << op_idx << ")");
+  switch (data_->pipeline_kind()) {
+    case TurboshaftPipelineKind::kCSA:
+    case TurboshaftPipelineKind::kTSABuiltin:
+    case TurboshaftPipelineKind::kJSToWasm:
+      // Builtin and JS-to-Wasm wrapper frames cannot lazy-deoptimize, so if a
+      // throwing op without `can_write()` (e.g. `StringAdd_NoMapCheck` in TSA)
+      // pauses in `Debug::OnException`, arbitrary JS can mutate heap memory
+      // before unwinding enters the catch block. (`object_maps_` is empty in
+      // builtin/wrapper pipelines; call `WipeAllMaps()` here if that changes.)
+      DCHECK(object_maps_.empty());
+      memory_.InvalidateMaybeAliasing();
+      break;
+    case TurboshaftPipelineKind::kJS:
+    case TurboshaftPipelineKind::kWasm:
+      // For JS/Wasm, throwing ops handle their own side effects, and
+      // Debug::OnException lazy-deoptimizes optimized JS frames / skips
+      // pausing on optimized Wasm frames. CatchBlockBeginOp has `can_allocate`,
+      // so string maps are still invalidated in `ProcessBlock`.
+      break;
+  }
 }
 
 bool IsInt32TruncatedLoadPattern(const Graph& graph, OpIndex change_idx,
@@ -816,8 +848,40 @@ bool LateLoadEliminationAnalyzer::BeginBlock(const Block* block) {
   constexpr int kForwardEdgeOffset = 1;
 
   bool loop_needs_revisit = false;
-  // Start a new snapshot for this block by merging information from
-  // predecessors.
+  // Switch {memory_} before {non_aliasing_objects_} so rolling back
+  // branch-/loop-local allocations clears their keys before their aliasing
+  // bit reverts to false (avoiding transient `offset_keys_`/`index_keys_`
+  // insertions in `OnAliasingChange`).
+  //
+  // Merging for {memory_} means setting values to Invalid unless all
+  // predecessors have the same value, and keeping {is_immutable} only when all
+  // predecessors agree that the slot is immutable.
+  // TODO(dmercadier): we could insert of Phis during the pass to merge existing
+  // information. This is a bit hard, because we are currently in an analyzer
+  // rather than a reducer. Still, we could "prepare" the insertion now and then
+  // really insert them during the Reduce phase of the CopyingPhase.
+  auto merge_memory =
+      [&](MemoryKey key,
+          base::Vector<const MemorySlotValue> predecessors) -> MemorySlotValue {
+    DCHECK(!predecessors.empty());
+    MemorySlotValue merged = predecessors[0];
+    if (merged.valid()) {
+      for (MemorySlotValue pred : predecessors.SubVectorFrom(1)) {
+        merged = merged.Intersect(pred);
+        if (!merged.valid()) break;
+      }
+    }
+    if (for_loop_revisit && merged != predecessors[kForwardEdgeOffset]) {
+      // {key} had a value in the loop header, but the backedge and the forward
+      // edge don't agree on its value, which means that the loop invalidated
+      // some memory data, and thus needs to be revisited.
+      loop_needs_revisit = true;
+    }
+    return merged;
+  };
+  memory_.StartNewSnapshot(base::VectorOf(predecessor_memory_snapshots_),
+                           merge_memory);
+
   auto merge_aliases = [&](AliasKey key,
                            base::Vector<const bool> predecessors) -> bool {
     if (for_loop_revisit && predecessors[kForwardEdgeOffset] &&
@@ -851,26 +915,6 @@ bool LateLoadEliminationAnalyzer::BeginBlock(const Block* block) {
   };
   object_maps_.StartNewSnapshot(base::VectorOf(predecessor_maps_snapshots_),
                                 merge_maps);
-
-  // Merging for {memory_} means setting values to Invalid unless all
-  // predecessors have the same value.
-  // TODO(dmercadier): we could insert of Phis during the pass to merge existing
-  // information. This is a bit hard, because we are currently in an analyzer
-  // rather than a reducer. Still, we could "prepare" the insertion now and then
-  // really insert them during the Reduce phase of the CopyingPhase.
-  auto merge_memory = [&](MemoryKey key,
-                          base::Vector<const OpIndex> predecessors) -> OpIndex {
-    if (for_loop_revisit && predecessors[kForwardEdgeOffset].valid() &&
-        predecessors[kBackedgeOffset] != predecessors[kForwardEdgeOffset]) {
-      // {key} had a value in the loop header, but the backedge and the forward
-      // edge don't agree on its value, which means that the loop invalidated
-      // some memory data, and thus needs to be revisited.
-      loop_needs_revisit = true;
-    }
-    return base::all_equal(predecessors) ? predecessors[0] : OpIndex::Invalid();
-  };
-  memory_.StartNewSnapshot(base::VectorOf(predecessor_memory_snapshots_),
-                           merge_memory);
 
   if (block->IsLoop()) return loop_needs_revisit;
   return false;

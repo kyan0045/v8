@@ -350,9 +350,13 @@ DEFINE_IMPLICATION(run_as_security_poc, disallow_unsafe_flags)
 // LINT.IfChange(FuzzingImplications)
 DEFINE_IMPLICATION(sandbox_trap_fuzzing, sandbox_fuzzing)
 DEFINE_IMPLICATION(sandbox_fuzzing, fuzzing)
+DEFINE_IMPLICATION(hole_fuzzing, fuzzing)
 DEFINE_IMPLICATION(allow_natives_for_differential_fuzzing, fuzzing)
 DEFINE_IMPLICATION(fuzzing, disallow_unsafe_flags)
-// LINT.ThenChange(/src/d8/d8.cc:FuzzingImplications)
+// LINT.ThenChange(
+//     /src/d8/d8.cc:FuzzingImplications,
+//     /tools/testrunner/objects/testcase.py:FuzzingImplications
+// )
 
 #define DEFINE_UNSAFE_FLAG(nam, cmt)                        \
   FLAG(BOOL, bool, nam, false, cmt " (test-only / unsafe)") \
@@ -406,16 +410,9 @@ DEFINE_BOOL(builtin_subclassing, true,
 DEFINE_BOOL(enable_sharedarraybuffer_per_context, false,
             "enable the SharedArrayBuffer constructor per context")
 
-DEFINE_BOOL(js_nonextensible_applies_to_private, false,
-            "non-extensibility includes private fields")
-
 DEFINE_EXPERIMENTAL_FEATURE(
     for_of_optimization,
     "Experimental flag for improving ForOf loops on ArrayIterator")
-
-DEFINE_EXPERIMENTAL_FEATURE(
-    enable_queue_microtask,
-    "ship a native queueMicrotask implementation on the global object")
 
 #ifdef V8_INTL_SUPPORT
 DEFINE_BOOL(icu_timezone_data, true, "get information about timezones from ICU")
@@ -878,6 +875,9 @@ DEFINE_BOOL(
 DEFINE_BOOL_READONLY(dict_property_const_tracking,
                      V8_DICT_PROPERTY_CONST_TRACKING_BOOL,
                      "Use const tracking on dictionary properties")
+DEFINE_BOOL_READONLY(dict_prototypes, V8_DICT_PROTOTYPES_BOOL,
+                     "Keep prototypes in dictionary mode and track prototype "
+                     "validity cell dependencies on dictionary properties")
 
 DEFINE_BOOL(script_context_cells, true,
             "Use context cells in script contexts, ie, const tracking let and "
@@ -1315,6 +1315,8 @@ DEFINE_STRING(sparkplug_filter, "*", "filter for Sparkplug baseline compiler")
 DEFINE_BOOL(sparkplug_needs_short_builtins, false,
             "only enable Sparkplug baseline compiler when "
             "--short-builtin-calls are also enabled")
+DEFINE_BOOL(sparkplug_reg_cache, false,
+            "cache bytecode registers in machine registers in Sparkplug code")
 DEFINE_INT(baseline_batch_compilation_threshold, 4 * KB,
            "the estimated instruction size of a batch to trigger compilation")
 DEFINE_DEVELOPER_FLAG(trace_baseline, "trace baseline compilation")
@@ -1329,17 +1331,6 @@ DEFINE_BOOL(shared_strings, false, "allow sharing of strings")
 DEFINE_IMPLICATION(shared_strings, shared_heap)
 DEFINE_BOOL_READONLY(shared_string_table, false,
                      "DEPRECATED. internalize strings into shared table")
-DEFINE_BOOL_READONLY(always_use_string_forwarding_table, false,
-                     "use string forwarding table instead of thin strings for "
-                     "all strings (experimental)")
-
-DEFINE_SIZE_T(initial_shared_heap_size, 0,
-              "initial size of the shared heap (in Mbytes); "
-              "other heap size flags (e.g. initial_heap_size) take precedence")
-DEFINE_SIZE_T(
-    max_shared_heap_size, 0,
-    "max size of the shared heap (in Mbytes); "
-    "other heap size flags (e.g. max_shared_heap_size) take precedence")
 
 DEFINE_BOOL(concurrent_builtin_generation, false,
             "generate builtins concurrently on separate threads in mksnapshot")
@@ -1472,7 +1463,7 @@ DEFINE_BOOL(
     trace_turbo_stack_accesses, false,
     "trace stack load/store counters for optimized code in run-time (x64 only)")
 
-// When fuzzing and concurrent compilation is enabled, disable Turbofan
+// When fuzzing and concurrent compilation is enabled, disable Turbofan/Maglev
 // tracing flags since reading/printing heap state is not thread-safe and
 // leads to false positives on TSAN bots.
 // TODO(chromium:1205289): Teach relevant fuzzers to not pass TF tracing
@@ -1510,6 +1501,8 @@ DEFINE_DISABLE_FLAG_IMPLICATION(fuzzing_and_concurrent_recompilation,
 #endif
 DEFINE_DISABLE_FLAG_IMPLICATION(fuzzing_and_concurrent_recompilation,
                                 trace_turbo_stack_accesses)
+DEFINE_DISABLE_FLAG_IMPLICATION(fuzzing_and_concurrent_recompilation,
+                                trace_maglev)
 
 DEFINE_BOOL(turbo_verify, DEBUG_BOOL, "verify TurboFan graphs at each phase")
 DEFINE_STRING(turbo_verify_machine_graph, nullptr,
@@ -1799,6 +1792,10 @@ DEFINE_BOOL(turbolev, false,
 DEFINE_WEAK_IMPLICATION(array_destructure_bytecode, turbolev)
 DEFINE_NEG_IMPLICATION(turbofan && !turbolev, array_destructure_bytecode)
 
+DEFINE_BOOL(turbolev_regexp_quick_check, false,
+            "reject regexp mismatches with an inline quick check in front of "
+            "calls to the fast regexp builtins")
+
 DEFINE_DEVELOPER_FLAG(print_turbolev_frontend,
                       "print Turbolev frontend (Maglev graphs)")
 DEFINE_STRING(turbolev_phase_filter, "*",
@@ -1811,6 +1808,7 @@ DEFINE_EXPERIMENTAL_FEATURE(
     turbolev_future,
     "enable Turbolev features that we want to ship in the not-too-far future")
 DEFINE_IMPLICATION(turbolev_future, turbolev)
+DEFINE_WEAK_IMPLICATION(turbolev_future, turbolev_regexp_quick_check)
 DEFINE_NEG_IMPLICATION(turbofan && !turbolev, forin_enumerator_holder)
 
 #if TAGGED_SIZE_8_BYTES
@@ -2059,8 +2057,8 @@ DEFINE_DEVELOPER_FLAG(
     trace_wasm_offheap_memory,
     "print details of wasm off-heap memory when the memory measurement "
     "API is used")
-DEFINE_BOOL(
-    print_wasm_offheap_memory_size, false,
+DEFINE_DEVELOPER_FLAG(
+    print_wasm_offheap_memory_size,
     "print off-heap memory consumption per module and engine when they die")
 DEFINE_DEBUG_BOOL(trace_wasm_serialization, false,
                   "trace serialization/deserialization")
@@ -2087,6 +2085,7 @@ DEFINE_NEG_NEG_IMPLICATION(liftoff, wasm_dynamic_tiering)
 DEFINE_BOOL(wasm_sync_tier_up, false, "run Wasm tier up jobs synchronously")
 DEFINE_INT(wasm_tiering_budget, 13'000'000,
            "budget for dynamic tiering (rough approximation of bytes executed")
+DEFINE_MIN_VALUE_IMPLICATION(wasm_tiering_budget, 1)
 DEFINE_SMI(wasm_wrapper_tiering_budget, wasm::kGenericWrapperBudget,
            "budget for wrapper tierup (number of calls until tier-up)")
 DEFINE_MIN_VALUE_IMPLICATION(wasm_wrapper_tiering_budget, 1)
@@ -2153,11 +2152,11 @@ DEFINE_DEVELOPER_FLAG(
 // together with {liftoff} and {no_wasm_tier_up} to force some functions to be
 // compiled with TurboFan or for debug.
 DEFINE_INT(wasm_tier_mask_for_testing, 0,
-           "bitmask of declared(!) function indices to compile with TurboFan "
-           "instead of Liftoff")
+           "bitmask of defined (non-imported) function indices to compile with "
+           "TurboFan instead of Liftoff")
 DEFINE_INT(wasm_debug_mask_for_testing, 0,
-           "bitmask of declared(!) function indices to compile for debugging, "
-           "only applies if the tier is Liftoff")
+           "bitmask of defined (non-imported) function indices to compile for "
+           "debugging, only applies if the tier is Liftoff")
 DEFINE_UNSAFE_FLAG(wasm_pgo_to_file,
                    "experimental: dump Wasm PGO information to a local file")
 DEFINE_NEG_IMPLICATION(wasm_pgo_to_file, single_threaded)
@@ -2381,8 +2380,11 @@ DEFINE_IMPLICATION(wasm_jitless_if_available_for_testing, wasm_jitless)
 DEFINE_BOOL_READONLY(drumbrake_exnref, false,
                      "enable new exception-handling support in the Wasm "
                      "interpreter")
-DEFINE_BOOL(drumbrake_compact_bytecode, false,
-            "Compress the Wasm interpreter bytecode")
+
+// Disabled: pinned read-only so the compact bytecode encoding can never be
+// enabled, even via --drumbrake-compact-bytecode on the command line.
+DEFINE_BOOL_READONLY(drumbrake_compact_bytecode, false,
+                     "Compress the Wasm interpreter bytecode")
 DEFINE_DEVELOPER_FLAG(trace_drumbrake_compact_bytecode,
                       "Traces the Wasm interpreter compact bytecode")
 DEFINE_BOOL(drumbrake_fuzzer_timeout, false,
@@ -2446,11 +2448,11 @@ DEFINE_BOOL_READONLY(drumbrake_exnref, false, "")
 #endif  // V8_ENABLE_DRUMBRAKE
 
 DEFINE_BOOL(wasm_allow_mixed_eh_for_testing, false,
-            "Allow mixed legacy and new exception handling instructions in the "
-            "same wasm module")
-// %WasmGenerateRandomModule() can generate modules with a mix of old and new EH
-// instructions, and crashes if the module does not compile.
-// So always allow mixing old and new EH for fuzzing.
+            "Allow legacy exception handling instructions to be used with new "
+            "exception handling or other new wasm features in the same module")
+// %WasmGenerateRandomModule() can generate modules mixing legacy EH with new
+// EH or other new features, and crashes if the module does not compile.
+// So always allow mixing legacy EH for fuzzing.
 DEFINE_IMPLICATION(fuzzing, wasm_allow_mixed_eh_for_testing)
 
 #if V8_TARGET_ARCH_ARM || V8_TARGET_ARCH_ARM64 || V8_TARGET_ARCH_X64 ||   \
@@ -2524,8 +2526,6 @@ DEFINE_INT(stress_sampling_allocation_profiler, 0,
            "Enables sampling allocation profiler with X as a sample interval")
 
 // Garbage collections flags.
-DEFINE_BOOL(lazy_new_space_shrinking, false,
-            "Enables the lazy new space shrinking strategy")
 DEFINE_SIZE_T(min_semi_space_size, 0,
               "min size of a semi-space (in MBytes), the new space consists of "
               "two semi-spaces")
@@ -2535,17 +2535,18 @@ DEFINE_SIZE_T(max_semi_space_size, 0,
 DEFINE_INT(semi_space_growth_factor, 2, "factor by which to grow the new space")
 // Set minimum semi space growth factor
 DEFINE_MIN_VALUE_IMPLICATION(semi_space_growth_factor, 2)
+DEFINE_SIZE_T(min_old_space_size, 0, "min size of the old space (in Mbytes)")
 DEFINE_SIZE_T(max_old_space_size, 0, "max size of the old space (in Mbytes)")
 DEFINE_SIZE_T(
     max_heap_size, 0,
     "max size of the heap (in Mbytes) "
     "both max_semi_space_size and max_old_space_size take precedence. "
     "All three flags cannot be specified at the same time.")
+DEFINE_REQUIREMENT(max_heap_size == 0 || max_semi_space_size == 0 ||
+                   max_old_space_size == 0)
 DEFINE_SIZE_T(initial_heap_size, 0, "initial size of the heap (in Mbytes)")
-DEFINE_SIZE_T(initial_old_space_size, 0, "initial old space size (in Mbytes)")
-DEFINE_SIZE_T(preconfigured_old_space_size, 32,
-              "preconfigured old space size (in Mbytes)")
-DEFINE_WEAK_VALUE_IMPLICATION(future, preconfigured_old_space_size, size_t{32})
+DEFINE_SIZE_T(initial_old_space_size, 0,
+              "initial size of the old space (in Mbytes)")
 DEFINE_BOOL(gc_global, false, "always perform global GCs")
 
 // TODO(12950): The next three flags only have an effect if
@@ -2600,9 +2601,6 @@ DEFINE_DEVELOPER_FLAG(
 
 DEFINE_INT(trace_allocation_stack_interval, -1,
            "print stack trace after <n> free-list allocations")
-DEFINE_INT(trace_duplicate_threshold_kb, 0,
-           "print duplicate objects in the heap if their size is more than "
-           "given threshold")
 DEFINE_DEVELOPER_FLAG(trace_fragmentation, "report fragmentation for old space")
 DEFINE_DEVELOPER_FLAG(trace_fragmentation_verbose,
                       "report fragmentation for old space (detailed)")
@@ -2622,7 +2620,6 @@ DEFINE_INT(incremental_marking_hard_trigger, 0,
 DEFINE_BOOL(incremental_marking_unified_schedule, false,
             "Use a single schedule for determining a marking schedule between "
             "JS and C++ objects.")
-DEFINE_DEVELOPER_FLAG(trace_unmapper, "Trace the unmapping")
 DEFINE_BOOL(parallel_scavenge, true, "parallel scavenge")
 DEFINE_BOOL(minor_gc_task, true, "schedule minor GC tasks")
 DEFINE_UINT(minor_gc_task_trigger, 80,
@@ -2633,12 +2630,12 @@ DEFINE_DEVELOPER_FLAG(trace_parallel_scavenge, "trace parallel scavenge")
 DEFINE_EXPERIMENTAL_FEATURE(
     cppgc_young_generation,
     "run young generation garbage collections in Oilpan")
-// CppGC young generation (enables unified young heap) is based on Minor MS.
-DEFINE_IMPLICATION(cppgc_young_generation, minor_ms)
 // Unified young generation disables the unmodified wrapper reclamation
 // optimization.
 DEFINE_NEG_IMPLICATION(cppgc_young_generation, reclaim_unmodified_wrappers)
 DEFINE_BOOL(optimize_gc_for_battery, false, "optimize GC for battery")
+DEFINE_BOOL(cppgc_decommit_free_memory, false,
+            "decommit free memory on cppgc pages during memory reducing GCs")
 #if defined(V8_ATOMIC_OBJECT_FIELD_WRITES)
 DEFINE_BOOL(concurrent_marking, true, "use concurrent marking")
 #else
@@ -2829,6 +2826,8 @@ DEFINE_BOOL(shortcut_strings_with_stack, true,
 DEFINE_BOOL(stress_compaction, false,
             "Stress GC compaction to flush out bugs with moving objects")
 DEFINE_BOOL(resize_large_object, true, "Support resizing of large objects")
+DEFINE_BOOL(shrink_string_table, false,
+            "Shrink off-heap StringTable at Mark-Compact safepoint")
 DEFINE_BOOL(stress_compaction_random, false,
             "Stress GC compaction by selecting random percent of pages as "
             "evacuation candidates. Overrides stress_compaction.")
@@ -2930,16 +2929,6 @@ DEFINE_NEG_NEG_IMPLICATION(cppheap_incremental_marking,
 DEFINE_NEG_NEG_IMPLICATION(concurrent_marking, cppheap_concurrent_marking)
 DEFINE_WEAK_IMPLICATION(concurrent_marking, cppheap_concurrent_marking)
 
-DEFINE_BOOL(memory_balancer, false,
-            "use membalancer, "
-            "a new heap limit balancing algorithm")
-DEFINE_FLOAT(memory_balancer_c_value, 3e-10,
-             "c value for membalancer. "
-             "A special constant to balance between memory and space tradeoff. "
-             "The smaller the more memory it uses.")
-DEFINE_NEG_IMPLICATION(memory_balancer, memory_reducer)
-DEFINE_DEVELOPER_FLAG(trace_memory_balancer, "print memory balancer behavior.")
-
 // assembler-ia32.cc / assembler-arm.cc / assembler-arm64.cc / assembler-x64.cc
 #ifdef V8_ENABLE_DEBUG_CODE
 DEFINE_BOOL(debug_code, DEBUG_BOOL,
@@ -2962,9 +2951,10 @@ DEFINE_BOOL_READONLY(trap_on_abort, true, "")
 DEFINE_BOOL_READONLY(slow_debug_code, false, "")
 #endif
 #ifdef V8_CODE_COMMENTS
-DEFINE_BOOL(code_comments, false,
-            "emit comments in code disassembly; for more readable source "
-            "positions you should add --no-concurrent_recompilation")
+DEFINE_DEVELOPER_FLAG(
+    code_comments,
+    "emit comments in code disassembly; for more readable source "
+    "positions you should add --no-concurrent_recompilation")
 #else
 DEFINE_BOOL_READONLY(code_comments, false, "")
 #endif
@@ -3355,15 +3345,10 @@ DEFINE_BOOL(native_code_counters, DEBUG_BOOL,
 // feature-flags.h instead of here to follow the regular launch process format.
 DEFINE_BOOL_READONLY(sparkplug_plus, false,
                      "enable dynamic patching on JS baseline code")
-DEFINE_BOOL_READONLY(sparkplug_inline_smi, false,
-                     "inline the Smi fast path of embedded feedback "
-                     "operations into baseline code")
 #endif
 DEFINE_IMPLICATION(sparkplug_plus, short_builtin_calls)
 
 DEFINE_BOOL(super_ic, true, "use an IC for super property loads")
-
-DEFINE_EXPERIMENTAL_FEATURE(mega_dom_ic, "use MegaDOM IC state for API objects")
 
 DEFINE_UINT(homomorphic_ic_count, 8, "local cache size in homomorphic ICs")
 DEFINE_REQUIREMENT(base::bits::IsPowerOfTwo(homomorphic_ic_count.value()))
@@ -3695,10 +3680,12 @@ DEFINE_BOOL(
 
 DEFINE_BOOL(
     hole_fuzzing, false,
-    "Fuzzers use this flag to turn DCHECKs into NOPs  and CHECK failures into "
-    "silent exits. This is useful if we want to find memory corruption "
-    "primitives with a leaked hole, where the engine is already in a weird "
-    "state")
+    "Enable hole fuzzing mode (Linux only; implies --fuzzing), for finding "
+    "memory corruption primitives with a leaked hole (see %LeakHole), where "
+    "the engine is already in a weird state. DCHECK failures are ignored; "
+    "CHECK failures, traps, and accesses to unmapped hole payloads become "
+    "non-zero exits instead of crashes.")
+DEFINE_IMPLICATION(hole_fuzzing, unmap_holes)
 
 //
 // Sandbox-related flags.
@@ -3873,10 +3860,8 @@ DEFINE_NEG_NEG_IMPLICATION(text_is_readable, partial_constant_pool)
 //
 // Minor mark sweep collector flags.
 //
-DEFINE_DEVELOPER_FLAG(trace_minor_ms_parallel_marking,
-                      "trace parallel marking for the young generation")
-DEFINE_EXPERIMENTAL_FEATURE(minor_ms, "perform young generation mark sweep GCs")
-DEFINE_IMPLICATION(minor_ms, page_promotion)
+DEFINE_BOOL_READONLY(minor_ms, false,
+                     "DEPRECATED. perform young generation mark sweep GCs")
 
 DEFINE_BOOL(concurrent_minor_ms_marking, true,
             "perform young generation marking concurrently")
@@ -3890,20 +3875,6 @@ DEFINE_NEG_NEG_IMPLICATION(concurrent_marking, concurrent_minor_ms_marking)
 DEFINE_BOOL_READONLY(
     black_allocated_pages, V8_ENABLE_BLACK_ALLOCATED_PAGES_BOOL,
     "allocate non-young objects during incremental marking on separate pages")
-
-#ifdef V8_ENABLE_STICKY_MARK_BITS
-#define V8_ENABLE_STICKY_MARK_BITS_BOOL true
-#if V8_ENABLE_BLACK_ALLOCATED_PAGES_BOOL
-#error "Black allocated pages are not supported with sticky mark bits"
-#endif  // V8_ENABLE_BLACK_ALLOCATED_PAGES_BOOL
-#else
-#define V8_ENABLE_STICKY_MARK_BITS_BOOL false
-#endif
-DEFINE_BOOL_READONLY(sticky_mark_bits, V8_ENABLE_STICKY_MARK_BITS_BOOL,
-                     "use sticky mark bits for separation of generations")
-DEFINE_IMPLICATION(sticky_mark_bits, minor_ms)
-// TODO(333906585): Copy mark bits and live bytes on compaction.
-DEFINE_NEG_IMPLICATION(sticky_mark_bits, compact)
 
 #ifndef DEBUG
 #define V8_MINOR_MS_CONCURRENT_MARKING_MIN_CAPACITY_DEFAULT 8
@@ -3927,7 +3898,6 @@ DEFINE_SIZE_T(minor_ms_min_lab_size_kb, 0,
 DEFINE_BOOL(
     handle_weak_ref_weakly_in_minor_gc, true,
     "Enables weak handling of WeakRef and FinalizationRegistry in minor GCs.")
-DEFINE_NEG_IMPLICATION(minor_ms, handle_weak_ref_weakly_in_minor_gc)
 DEFINE_NEG_IMPLICATION(scavenger_precise_object_pinning,
                        handle_weak_ref_weakly_in_minor_gc)
 DEFINE_NEG_IMPLICATION(scavenger_conservative_object_pinning,

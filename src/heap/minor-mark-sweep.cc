@@ -86,11 +86,7 @@ class YoungGenerationMarkingVerifier : public MarkingVerifierBase {
     // reachable from it, including old objects. This is fine since this
     // verifier will only check that young objects are marked.
     VerifyRoots();
-    if (v8_flags.sticky_mark_bits) {
-      VerifyMarking(heap_->sticky_space());
-    } else {
-      VerifyMarking(heap_->new_space());
-    }
+    VerifyMarking(heap_->new_space());
   }
 
   GarbageCollector collector() const override {
@@ -223,21 +219,6 @@ void YoungGenerationRememberedSetsMarkingWorklist::MarkingItem::
 }
 
 void YoungGenerationRememberedSetsMarkingWorklist::MarkingItem::
-    DeleteRememberedSets() {
-  DCHECK(IsAcquired());
-  if (slots_type_ == SlotsType::kRegularSlots) {
-    if (slot_set_) SlotSet::Delete(slot_set_);
-    if (background_slot_set_) SlotSet::Delete(background_slot_set_);
-  } else {
-    DCHECK_EQ(slots_type_, SlotsType::kTypedSlots);
-    DCHECK_NULL(background_slot_set_);
-    if (typed_slot_set_) {
-      RememberedSet<OLD_TO_NEW>::DeleteTyped(std::move(*typed_slot_set_));
-    }
-  }
-}
-
-void YoungGenerationRememberedSetsMarkingWorklist::MarkingItem::
     DeleteSetsOnTearDown() {
   if (slots_type_ == SlotsType::kRegularSlots) {
     if (slot_set_) SlotSet::Delete(slot_set_);
@@ -261,11 +242,7 @@ YoungGenerationRememberedSetsMarkingWorklist::
 YoungGenerationRememberedSetsMarkingWorklist::
     ~YoungGenerationRememberedSetsMarkingWorklist() {
   for (MarkingItem& item : remembered_sets_marking_items_) {
-    if (v8_flags.sticky_mark_bits) {
-      item.DeleteRememberedSets();
-    } else {
-      item.MergeAndDeleteRememberedSets();
-    }
+    item.MergeAndDeleteRememberedSets();
   }
 }
 
@@ -296,9 +273,8 @@ MinorMarkSweepCollector::MinorMarkSweepCollector(Heap* heap)
 void MinorMarkSweepCollector::PerformWrapperTracing() {
   TRACE_GC(heap_->tracer(), GCTracer::Scope::MINOR_MS_MARK_EMBEDDER_TRACING);
   local_marking_worklists()->PublishCppHeapObjects();
-  CppHeap::From(heap_->cpp_heap_)
-      ->AdvanceMarking(v8::base::TimeDelta::Max(), SIZE_MAX,
-                       StackState::kMayContainHeapPointers);
+  heap_->cpp_heap()->AdvanceMarking(v8::base::TimeDelta::Max(), SIZE_MAX,
+                                    StackState::kMayContainHeapPointers);
 }
 
 MinorMarkSweepCollector::~MinorMarkSweepCollector() = default;
@@ -325,12 +301,11 @@ void MinorMarkSweepCollector::FinishConcurrentMarking() {
   CHECK(heap_->concurrent_marking()->IsStopped());
   heap_->tracer()->SampleConcurrencyEsimate(
       heap_->concurrent_marking()->FetchAndResetConcurrencyEstimate());
-  CppHeap::From(heap_->cpp_heap_)->FinishConcurrentMarkingIfNeeded();
+  heap_->cpp_heap()->FinishConcurrentMarkingIfNeeded();
 }
 
 #ifdef DEBUG
-template <typename Space>
-static bool ExternalPointerRememberedSetsEmpty(Space* space) {
+static bool ExternalPointerRememberedSetsEmpty(PagedSpaceBase* space) {
   for (auto it = space->begin(); it != space->end();) {
     NormalPage* p = *(it++);
     if (p->slot_set<SURVIVOR_TO_EXTERNAL_POINTER>()) {
@@ -342,13 +317,13 @@ static bool ExternalPointerRememberedSetsEmpty(Space* space) {
 #endif
 
 void MinorMarkSweepCollector::StartMarking(bool force_use_background_threads) {
-#if defined(VERIFY_HEAP) && !V8_ENABLE_STICKY_MARK_BITS_BOOL
+#ifdef VERIFY_HEAP
   if (v8_flags.verify_heap) {
     for (NormalPage* page : *heap_->new_space()) {
       CHECK(page->marking_bitmap()->IsClean());
     }
   }
-#endif  // defined(VERIFY_HEAP) && !V8_ENABLE_STICKY_MARK_BITS_BOOL
+#endif  // VERIFY_HEAP
 
   // The state for background thread is saved here and maintained for the whole
   // GC cycle. Both CppHeap and regular V8 heap will refer to this flag.
@@ -361,7 +336,7 @@ void MinorMarkSweepCollector::StartMarking(bool force_use_background_threads) {
   use_background_threads_in_cycle_ =
       force_use_background_threads || heap_->ShouldUseBackgroundThreads();
 
-  auto* cpp_heap = CppHeap::From(heap_->cpp_heap_);
+  auto* cpp_heap = heap_->cpp_heap();
   // CppHeap's marker must be initialized before the V8 marker to allow
   // exchanging of worklists.
   if (cpp_heap->generational_gc_supported()) {
@@ -373,12 +348,8 @@ void MinorMarkSweepCollector::StartMarking(bool force_use_background_threads) {
   DCHECK_NULL(marking_worklists_);
   marking_worklists_ = std::make_unique<MarkingWorklists>();
   DCHECK_NULL(main_marking_visitor_);
-  if (v8_flags.sticky_mark_bits) {
-    DCHECK(ExternalPointerRememberedSetsEmpty(heap_->sticky_space()));
-  } else {
-    DCHECK(ExternalPointerRememberedSetsEmpty(
-        heap_->paged_new_space()->paged_space()));
-  }
+  DCHECK(ExternalPointerRememberedSetsEmpty(
+      heap_->paged_new_space()->paged_space()));
   main_marking_visitor_ =
       std::make_unique<YoungGenerationMainMarkingVisitor>(heap_);
   DCHECK_NULL(remembered_sets_marking_handler_);
@@ -402,26 +373,20 @@ void MinorMarkSweepCollector::Finish() {
     heap_->ResizeNewSpace();
   }
 
-  if (!v8_flags.sticky_mark_bits) {
-    heap_->new_space()->GarbageCollectionEpilogue();
-  }
+  heap_->new_space()->GarbageCollectionEpilogue();
 }
 
 void MinorMarkSweepCollector::CollectGarbage() {
   DCHECK(!heap_->mark_compact_collector()->in_use());
-  DCHECK(heap_->use_new_space());
+  DCHECK_NOT_NULL(heap_->new_space());
   DCHECK(!heap_->array_buffer_sweeper()->sweeping_in_progress());
   DCHECK(!sweeper()->AreMinorSweeperTasksRunning());
-  if (v8_flags.sticky_mark_bits) {
-    DCHECK(sweeper()->IsSweepingDoneForSpace(OLD_SPACE));
-  } else {
-    DCHECK(sweeper()->IsSweepingDoneForSpace(NEW_SPACE));
-  }
+  DCHECK(sweeper()->IsSweepingDoneForSpace(NEW_SPACE));
 
   is_in_atomic_pause_.store(true, std::memory_order_relaxed);
 
   MarkLiveObjects();
-  CppHeap::From(heap_->cpp_heap_)->ProcessCrossThreadWeakness();
+  heap_->cpp_heap()->ProcessCrossThreadWeakness();
   ClearNonLiveReferences();
 #ifdef VERIFY_HEAP
   if (v8_flags.verify_heap) {
@@ -431,7 +396,7 @@ void MinorMarkSweepCollector::CollectGarbage() {
   }
 #endif  // VERIFY_HEAP
 
-  CppHeap::From(heap_->cpp_heap_)->FinishMarkingAndProcessWeakness();
+  heap_->cpp_heap()->FinishMarkingAndProcessWeakness();
 
   Sweep();
   Finish();
@@ -448,9 +413,6 @@ void MinorMarkSweepCollector::CollectGarbage() {
 namespace {
 
 bool IsUnmarkedObjectInYoungGeneration(Heap* heap, FullObjectSlot p) {
-  if (v8_flags.sticky_mark_bits) {
-    return HeapLayout::InYoungGeneration(*p);
-  }
   DCHECK_IMPLIES(HeapLayout::InYoungGeneration(*p), Heap::InToPage(*p));
   return HeapLayout::InYoungGeneration(*p) &&
          !heap->non_atomic_marking_state()->IsMarked(Cast<HeapObject>(*p));
@@ -468,7 +430,7 @@ void MinorMarkSweepCollector::ClearNonLiveReferences() {
              GCTracer::Scope::MINOR_MS_CLEAR_WEAK_GLOBAL_HANDLES);
     isolate->global_handles()->ProcessWeakYoungObjects(
         nullptr, &IsUnmarkedObjectInYoungGeneration);
-    if (CppHeap::From(heap_->cpp_heap_)->generational_gc_supported()) {
+    if (heap_->cpp_heap()->generational_gc_supported()) {
       isolate->traced_handles()->ResetYoungDeadNodes(
           &IsUnmarkedObjectInYoungGeneration);
     } else {
@@ -543,6 +505,19 @@ void VisitObjectWithCppHeapPointerField(
   DCHECK(IsCppHeapPointerWrapperObject(object));
   DCHECK(!HeapLayout::InYoungGeneration(object));
 
+  if (IsNativeContext(object)) {
+    Tagged<NativeContext> context = Cast<NativeContext>(object);
+    for (int i = 0; i < V8_EMBEDDER_DATA_ARRAY_SIZE; ++i) {
+      void* wrappable = nullptr;
+      if (EmbedderDataSlot(context, i)
+              .ToAlignedPointer(isolate, &wrappable, kAnyCppHeapPointer) &&
+          wrappable) {
+        worklist.cpp_marking_state()->MarkAndPush(wrappable);
+      }
+    }
+    return;
+  }
+
   // Wrapper using cpp_heap_wrappable field.
   void* wrappable = CppHeapObjectWrapper::From(object).GetCppHeapWrappable(
       isolate, kAnyCppHeapPointer);
@@ -555,7 +530,7 @@ void VisitObjectWithCppHeapPointerField(
 void MinorMarkSweepCollector::MarkRootsFromTracedHandles(
     YoungGenerationRootMarkingVisitor& root_visitor) {
   TRACE_GC(heap_->tracer(), GCTracer::Scope::MINOR_MS_MARK_TRACED_HANDLES);
-  auto* cpp_heap = CppHeap::From(heap_->cpp_heap_);
+  auto* cpp_heap = heap_->cpp_heap();
   if (cpp_heap->generational_gc_supported()) {
     // Visit the Oilpan-to-V8 remembered set.
     heap_->isolate()->traced_handles()->IterateAndMarkYoungRootsWithOldHosts(
@@ -607,10 +582,7 @@ class MinorMSConservativeStackVisitor
  private:
   static constexpr bool kOnlyVisitMainV8Cage [[maybe_unused]] = true;
 
-  static bool FilterPage(const MemoryChunk* chunk) {
-    return v8_flags.sticky_mark_bits ? !chunk->ContainsOnlyOldObjects()
-                                     : chunk->IsToPage();
-  }
+  static bool FilterPage(const MemoryChunk* chunk) { return chunk->IsToPage(); }
   static bool FilterLargeObject(Tagged<HeapObject>, MapWord) { return true; }
   static bool FilterNormalObject(Tagged<HeapObject>, MapWord, MarkingBitmap*) {
     return true;
@@ -664,8 +636,7 @@ void MinorMarkSweepCollector::MarkLiveObjects() {
   MarkRoots(root_visitor, was_marked_incrementally);
 
   // CppGC starts parallel marking tasks that will trace TracedReferences.
-  CppHeap::From(heap_->cpp_heap())
-      ->EnterFinalPause(heap_->embedder_stack_state_);
+  heap_->cpp_heap()->EnterFinalPause(heap_->embedder_stack_state_);
 
   {
     // Mark the transitive closure in parallel.
@@ -688,7 +659,7 @@ void MinorMarkSweepCollector::MarkLiveObjects() {
 
   {
     TRACE_GC(heap_->tracer(), GCTracer::Scope::MINOR_MS_MARK_CLOSURE);
-    CppHeap::From(heap_->cpp_heap())->EnterProcessGlobalAtomicPause();
+    heap_->cpp_heap()->EnterProcessGlobalAtomicPause();
     DrainMarkingWorklist();
   }
   CHECK(local_marking_worklists()->IsEmpty());
@@ -740,10 +711,7 @@ void MinorMarkSweepCollector::DrainMarkingWorklist() {
 }
 
 void MinorMarkSweepCollector::TraceFragmentation() {
-  PagedSpaceBase* new_space =
-      v8_flags.sticky_mark_bits ? heap_->sticky_space()
-                                : static_cast<PagedSpaceBase*>(
-                                      heap_->paged_new_space()->paged_space());
+  PagedSpaceBase* new_space = heap_->paged_new_space()->paged_space();
   PtrComprCageBase cage_base(heap_->isolate());
   const std::array<size_t, 4> free_size_class_limits = {0, 1024, 2048, 4096};
   size_t free_bytes_of_class[free_size_class_limits.size()] = {0};
@@ -751,7 +719,8 @@ void MinorMarkSweepCollector::TraceFragmentation() {
   size_t allocatable_bytes = 0;
   for (NormalPage* p : *new_space) {
     Address free_start = p->area_start();
-    for (auto [object, size] : LiveObjectRange(p)) {
+    for (auto [object, size] :
+         LiveObjectRange<ConcurrencyMode::kSynchronous>(p)) {
       Address free_end = object.address();
       if (free_end != free_start) {
         size_t free_bytes = free_end - free_start;
@@ -802,7 +771,6 @@ intptr_t NewSpacePageEvacuationThreshold() {
 
 bool ShouldMovePage(NormalPage* p, intptr_t live_bytes, intptr_t wasted_bytes) {
   DCHECK(v8_flags.page_promotion);
-  DCHECK(!v8_flags.sticky_mark_bits);
   Heap* heap = p->heap();
   DCHECK(!p->never_evacuate());
   const bool should_move_page =
@@ -907,38 +875,6 @@ bool MinorMarkSweepCollector::StartSweepNewSpace() {
   return has_promoted_pages;
 }
 
-void MinorMarkSweepCollector::StartSweepNewSpaceWithStickyBits() {
-  TRACE_GC(heap_->tracer(), GCTracer::Scope::MINOR_MS_SWEEP_NEW);
-  PagedSpaceBase* paged_space = heap_->sticky_space();
-  paged_space->ClearAllocatorState();
-
-  for (auto it = paged_space->begin(); it != paged_space->end();) {
-    NormalPage* p = *(it++);
-    DCHECK(p->SweepingDone());
-
-    intptr_t live_bytes_on_page = p->live_bytes();
-    if (live_bytes_on_page == 0) {
-      // Don't release empty pages with sticky bits, since there may be other
-      // live old objects not accounted in current live bytes.
-      sweeper()->SweepEmptyNewSpacePage(p);
-      continue;
-    }
-
-    // TODO(333906585): Fix the promotion counter.
-    sweeper()->AddPage(OLD_SPACE, p);
-  }
-
-  static_cast<StickySpace*>(paged_space)
-      ->set_old_objects_size(paged_space->Size());
-
-#ifdef V8_COMPRESS_POINTERS
-  // Now that we have evacuated any external pointers, rebuild EPT free-lists
-  // for the new space.
-  heap_->isolate()->external_pointer_table().SweepAndCompact(
-      heap_->young_external_pointer_space(), heap_->isolate()->counters());
-#endif
-}
-
 bool MinorMarkSweepCollector::SweepNewLargeSpace() {
   TRACE_GC(heap_->tracer(), GCTracer::Scope::MINOR_MS_SWEEP_NEW_LO);
   NewLargeObjectSpace* new_lo_space = heap_->new_lo_space();
@@ -982,11 +918,7 @@ void MinorMarkSweepCollector::Sweep() {
       perfetto::Flow::ProcessScoped(
           sweeper_->GetTraceIdForFlowEvent(GCTracer::Scope::MINOR_MS_SWEEP)));
 
-  if (v8_flags.sticky_mark_bits) {
-    StartSweepNewSpaceWithStickyBits();
-  } else {
-    StartSweepNewSpace();
-  }
+  StartSweepNewSpace();
 
   SweepNewLargeSpace();
 
@@ -1001,10 +933,7 @@ void MinorMarkSweepCollector::Sweep() {
 
   sweeper()->StartMinorSweeperTasks();
   DCHECK_EQ(0, heap_->new_lo_space()->Size());
-  const bool empty_new_space =
-      v8_flags.sticky_mark_bits
-          ? heap_->sticky_space()->young_objects_size() == 0
-          : heap_->new_space()->Size() == 0;
+  const bool empty_new_space = heap_->new_space()->Size() == 0;
   heap_->array_buffer_sweeper()->RequestSweep(
       ArrayBufferSweeper::SweepingType::kYoung,
       empty_new_space ? ArrayBufferSweeper::TreatAllYoungAsPromoted::kYes

@@ -13,7 +13,7 @@ The corpus programs and the crash files are plain JavaScript files.
 ## Status
 
 - Redline is experimental, and it builds only on Linux.
-- The V8 bots compile Redline on Linux, because the root `BUILD.gn` adds `experimental/redline` to `gn_all`.
+- Builds include Redline only with the GN arg `v8_build_redline=true`. Then the root `BUILD.gn` adds `experimental/redline` to `gn_all`. The basic Linux64 bots set it and compile Redline.
 - The bots do not run the Redline tests yet. Run the [checks](#checks) before you upload a change.
 - With a d8 that has coverage counters, Redline can fuzz the changes of a CL (change-based fuzzing). See [TUTORIAL.md](TUTORIAL.md) section 7.9.
 
@@ -37,7 +37,7 @@ autoninja -C out/fuzzbuild d8
 Redline itself needs no coverage instrumentation:
 
 ```shell
-gn gen out/redline --args='is_debug=false target_cpu="x64" use_allocator_shim=false use_remoteexec=true'
+gn gen out/redline --args='is_debug=false target_cpu="x64" use_allocator_shim=false v8_build_redline=true use_remoteexec=true'
 autoninja -C out/redline redline
 ```
 
@@ -105,13 +105,14 @@ out/redline/redline fuzz --d8=out/fuzzbuild/d8 --preset=maglev --jobs=4 --durati
 | `engine/` | The configuration, the fuzzer and its workers, the stages, the shared coverage, the crash signatures, the amplify step, the importer and the prelude. |
 | `exec/` | The REPRL client, the coverage map, the script runner, the target options, and the plain d8 runs of the amplify step. |
 | `fast/` | FAST: the syntax tree, the arena, the lexer, the parser, the printer and the scope analysis. |
-| `generators/` | The code generators, the expression synthesis that they share (`CodeGen`), and the Wasm module generator. |
+| `generators/` | The code generators, the expression synthesis that they share (`CodeGen`), and the WebAssembly module generators. |
 | `minimizer/` | The minimizer and its reducers. |
-| `mutators/` | The mutators. `Explore` and `Probing` run the program in the target before they choose a change. |
+| `mutators/` | The JavaScript and WebAssembly mutators. `Explore`, `Probing` and `Fixup` run the program in the target before they choose a change. |
 | `presets/` | The built-in presets: one JSON configuration for each area of V8. |
 | `skills/` | The skills for AI agents: the presubmit checks, the A/B tests, the known bugs, change-based fuzzing, the generators and ASD-STE100. [AGENTS.md](AGENTS.md) lists them. |
 | `testdata/` | The golden traces of `redline selftest --offline`. [testdata/README.md](testdata/README.md) describes them. |
 | `tools/` | `edge_map.py` and `change_targets.py`, which make the targets of change-based fuzzing. |
+| `wasm/` | WebAssembly typing analysis, section, wire and invalid editing, opcode tables, typed synthesis, cache, canonicalizer guard and V8 wrapper. |
 
 ## Code conventions
 

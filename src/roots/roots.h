@@ -160,7 +160,6 @@ class RootVisitor;
   V(Map, global_dictionary_map, GlobalDictionaryMap)                           \
   V(Map, interceptor_info_map, InterceptorInfoMap)                             \
   V(Map, many_closures_cell_map, ManyClosuresCellMap)                          \
-  V(Map, mega_dom_handler_map, MegaDomHandlerMap)                              \
   V(Map, module_info_map, ModuleInfoMap)                                       \
   V(Map, name_dictionary_map, NameDictionaryMap)                               \
   V(Map, name_to_index_hash_table_map, NameToIndexHashTableMap)                \
@@ -186,7 +185,6 @@ class RootVisitor;
   V(Map, source_text_module_map, SourceTextModuleMap)                          \
   V(Map, swiss_name_dictionary_map, SwissNameDictionaryMap)                    \
   V(Map, synthetic_module_map, SyntheticModuleMap)                             \
-  IF_WASM(V, Map, wasm_func_ref_map, WasmFuncRefMap)                           \
   IF_WASM(V, Map, wasm_null_map, WasmNullMap)                                  \
   IF_WASM(V, Map, wasm_resume_data_map, WasmResumeDataMap)                     \
   IF_WASM(V, Map, wasm_continuation_object_map, WasmContinuationObjectMap)     \
@@ -194,7 +192,6 @@ class RootVisitor;
   IF_WASM(V, Map, wasm_type_info_map, WasmTypeInfoMap)                         \
   V(Map, weak_array_list_map, WeakArrayListMap)                                \
   V(Map, ephemeron_hash_table_map, EphemeronHashTableMap)                      \
-  V(Map, embedder_data_array_map, EmbedderDataArrayMap)                        \
   V(Map, weak_cell_map, WeakCellMap)                                           \
   V(Map, uninitialized_heap_number_map, UninitializedHeapNumberMap)            \
   TRUSTED_OBJECT_MAP_ROOT_LIST(V)                                              \
@@ -223,12 +220,6 @@ class RootVisitor;
     UncachedExternalOneByteStringMap)                                          \
   V(Map, shared_seq_one_byte_string_map, SharedSeqOneByteStringMap)            \
   V(Map, shared_seq_two_byte_string_map, SharedSeqTwoByteStringMap)            \
-  V(Map, shared_external_one_byte_string_map, SharedExternalOneByteStringMap)  \
-  V(Map, shared_external_two_byte_string_map, SharedExternalTwoByteStringMap)  \
-  V(Map, shared_uncached_external_one_byte_string_map,                         \
-    SharedUncachedExternalOneByteStringMap)                                    \
-  V(Map, shared_uncached_external_two_byte_string_map,                         \
-    SharedUncachedExternalTwoByteStringMap)                                    \
   /* Oddball maps */                                                           \
   V(Map, undefined_map, UndefinedMap)                                          \
   V(Map, null_map, NullMap)                                                    \
@@ -374,7 +365,6 @@ class RootVisitor;
   V(Script, empty_script, EmptyScript)                                         \
   /* Protectors */                                                             \
   V(PropertyCell, no_elements_protector, NoElementsProtector)                  \
-  V(PropertyCell, mega_dom_protector, MegaDOMProtector)                        \
   V(PropertyCell, no_profiling_protector, NoProfilingProtector)                \
   V(PropertyCell, no_undetectable_objects_protector,                           \
     NoUndetectableObjectsProtector)                                            \
@@ -398,8 +388,6 @@ class RootVisitor;
   V(PropertyCell, string_iterator_protector, StringIteratorProtector)          \
   V(PropertyCell, string_wrapper_to_primitive_protector,                       \
     StringWrapperToPrimitiveProtector)                                         \
-  V(PropertyCell, number_string_not_regexp_like_protector,                     \
-    NumberStringNotRegexpLikeProtector)                                        \
   /* Caches */                                                                 \
   V(FixedArray, string_split_cache, StringSplitCache)                          \
   V(FixedArray, regexp_multiple_cache, RegExpMultipleCache)                    \

@@ -388,6 +388,13 @@ struct PushParameter {
 
   turboshaft::OpIndex node;
   LinkageLocation location;
+#if V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
+  // For Wasm return values in registers that need pointer decompression, `op`
+  // holds the temporary operand at the return location so `EmitPrepareResults`
+  // can decompress it into `node`'s virtual register.
+  InstructionOperand op;
+  bool needs_decompression = false;
+#endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
 };
 
 enum class FrameStateInputKind { kAny, kStackSlot };
@@ -980,6 +987,12 @@ class V8_EXPORT_PRIVATE InstructionSelector final
   }
 #endif  // V8_ENABLE_SIMD128
 
+#if V8_TARGET_ARCH_64_BIT
+  // Whether {node} leaves the upper 32 bits of its 64-bit register zero.
+  bool ZeroExtendsWord32ToWord64(turboshaft::OpIndex node,
+                                 int recursion_depth = 0);
+#endif  // V8_TARGET_ARCH_64_BIT
+
  private:
   friend OperandGenerator;
 
@@ -1125,6 +1138,9 @@ class V8_EXPORT_PRIVATE InstructionSelector final
   // Visit the node and generate code for IEEE 754 functions.
   void VisitFloat64Ieee754Binop(turboshaft::OpIndex, InstructionCode code);
   void VisitFloat64Ieee754Unop(turboshaft::OpIndex, InstructionCode code);
+
+  void EmitDecompressTaggedParam(turboshaft::OpIndex node,
+                                 InstructionOperand temp_op);
 
 #define DECLARE_GENERATOR_T(x) void Visit##x(turboshaft::OpIndex node);
   DECLARE_GENERATOR_T(Word32And)
@@ -1353,7 +1369,6 @@ class V8_EXPORT_PRIVATE InstructionSelector final
   MACHINE_SIMD256_OP_LIST(DECLARE_GENERATOR_T)
   IF_WASM(DECLARE_GENERATOR_T, LoadStackPointer)
   IF_WASM(DECLARE_GENERATOR_T, SetStackPointer)
-  IF_WASM(DECLARE_GENERATOR_T, WasmFXArgBuffer)
 #undef DECLARE_GENERATOR_T
 
   // Visit the load node with a value and opcode to replace with.
@@ -1534,8 +1549,6 @@ class V8_EXPORT_PRIVATE InstructionSelector final
                                         ArchOpcode uint64_op);
 
 #if V8_TARGET_ARCH_64_BIT
-  bool ZeroExtendsWord32ToWord64(turboshaft::OpIndex node,
-                                 int recursion_depth = 0);
   void MarkNodeAsNotZeroExtended(turboshaft::OpIndex node);
   bool ZeroExtendsWord32ToWord64NoPhis(turboshaft::OpIndex node);
 
@@ -1589,6 +1602,7 @@ class V8_EXPORT_PRIVATE InstructionSelector final
   BitVector used_;
   IntVector effect_level_;
   int current_effect_level_;
+  bool seen_call_in_block_ = false;
   IntVector virtual_registers_;
   IntVector virtual_register_rename_;
   InstructionScheduler* scheduler_;
@@ -1628,6 +1642,11 @@ class V8_EXPORT_PRIVATE InstructionSelector final
   // for non-phi nodes.
   ZoneVector<Upper32BitsState> phi_states_;
 #endif
+
+#if V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
+  ZoneVector<std::pair<turboshaft::OpIndex, int>> params_to_decompress_;
+  int param_instructions_start_ = -1;
+#endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
 
 // CCMP branch-cascade fusion is compiled only where a ccmp emission path
 // exists: ARM64 (native) and x64 with APX (runtime-gated on APX availability).

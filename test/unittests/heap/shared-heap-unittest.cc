@@ -8,6 +8,7 @@
 #include "src/base/platform/semaphore.h"
 #include "src/heap/heap-write-barrier.h"
 #include "src/heap/heap.h"
+#include "src/heap/marking-barrier.h"
 #include "src/heap/parked-scope-inl.h"
 #include "src/objects/bytecode-array.h"
 #include "src/objects/fixed-array.h"
@@ -1011,6 +1012,58 @@ TEST_F(SharedHeapTest, WriteBarrierForRange_SharedHeapMarking) {
   InvokeMajorGC(isolate);
 }
 
+TEST_F(SharedHeapTest, FlushBytecodeWithSharedTrustedPointers) {
+  SaveFlags save_flags;
+  ManualGCScope manual_gc_scope(i_isolate());
+  v8_flags.flush_bytecode.Set(true);
+
+  i_isolate()->main_thread_local_isolate()->ExecuteMainThreadWhileParked(
+      [](const ParkedScope&) {
+        IsolateWithContextWrapper isolate_wrapper;
+        v8::Isolate* client_isolate = isolate_wrapper.v8_isolate();
+        Isolate* i_client_isolate = isolate_wrapper.isolate();
+        Factory* factory = i_client_isolate->factory();
+        HandleScope scope(i_client_isolate);
+        IndirectHandle<SharedFunctionInfo> sfi;
+        {
+          HandleScope nested_scope(i_client_isolate);
+          v8::Local<v8::Context> context = client_isolate->GetCurrentContext();
+          v8::Local<v8::Value> fn =
+              v8::Script::Compile(
+                  context,
+                  v8::String::NewFromUtf8Literal(
+                      client_isolate,
+                      "(function() { var f = function() { var x = 1; var y = "
+                      "2; return x + y;  }; f(); return f; })()"))
+                  .ToLocalChecked()
+                  ->Run(context)
+                  .ToLocalChecked();
+          IndirectHandle<SharedFunctionInfo> inner_sfi(
+              Cast<JSFunction>(*v8::Utils::OpenDirectHandle(*fn))->shared(),
+              i_client_isolate);
+          DirectHandle<BytecodeArray> bc(
+              inner_sfi->GetBytecodeArray(i_client_isolate), i_client_isolate);
+          DirectHandle<TrustedByteArray> shared_table =
+              factory->NewTrustedByteArray(3, AllocationType::kSharedTrusted);
+          bc->set_source_position_table(*shared_table, kReleaseStore);
+          bc->set_handler_table(*shared_table);
+          SharedFunctionInfo::EnsureOldForTesting(*inner_sfi);
+          sfi = nested_scope.CloseAndEscape(inner_sfi);
+        }
+
+        {
+          DisableConservativeStackScanningScopeForTesting no_stack_scanning(
+              i_client_isolate->heap());
+          i::InvokeMajorGC(i_client_isolate);
+        }
+        EXPECT_FALSE(sfi->is_compiled());
+
+        i_client_isolate->heap()->CollectGarbageShared(
+            i_client_isolate->main_thread_local_heap(),
+            GarbageCollectionReason::kTesting);
+      });
+}
+
 #if V8_ENABLE_WEBASSEMBLY
 namespace {
 
@@ -1224,9 +1277,72 @@ TEST_F(SharedHeapTest,
 
   InvokeMajorGC(isolate);
 }
+
+TEST_F(SharedHeapTest,
+       SharedUntrustedToSharedTrustedWriteBarrierBlackAllocated) {
+  if (!v8_flags.incremental_marking || !v8_flags.black_allocated_pages) return;
+  Isolate* isolate = i_isolate();
+  ManualGCScope manual_gc_scope(isolate);
+  HandleScope scope(isolate);
+
+  DirectHandle<FixedArray> shared_host =
+      isolate->factory()->NewFixedArray(2, AllocationType::kSharedOld);
+
+  isolate->heap()->StartIncrementalMarking(GCFlag::kNoFlags,
+                                           GarbageCollectionReason::kTesting);
+  DirectHandle<WasmDispatchTable> trusted_handle =
+      NewSharedWasmDispatchTableForTesting(isolate);
+
+  SetupClientIsolateAndRunCallback(
+      [raw_host = *shared_host, raw_trusted = *trusted_handle](
+          v8::Isolate* client_isolate, Isolate* i_client_isolate) {
+        Address slot_addr = raw_host->RawFieldOfFirstElement().address();
+        TrustedPointerSlot slot(slot_addr,
+                                kSharedWasmDispatchTableTrustedPointerTag);
+        slot.Release_Store(raw_trusted);
+        WriteBarrier::ForTrustedPointer(raw_host, slot, raw_trusted,
+                                        UPDATE_WRITE_BARRIER);
+        EXPECT_TRUE(
+            i_client_isolate->heap()->marking_state()->IsUnmarked(raw_trusted));
+        raw_host->set(0, Smi::zero());
+      });
+
+  InvokeMajorGC(isolate);
+}
 #endif  // V8_ENABLE_SANDBOX
 
 #endif  // V8_ENABLE_WEBASSEMBLY
+
+TEST_F(SharedHeapTest, ClientIsolateSharedMarkingFlagDuringSetup) {
+  if (!v8_flags.incremental_marking) return;
+  Isolate* isolate = i_isolate();
+  ManualGCScope manual_gc_scope(isolate);
+  HandleScope scope(isolate);
+
+  isolate->heap()->StartIncrementalMarking(GCFlag::kNoFlags,
+                                           GarbageCollectionReason::kTesting);
+  ASSERT_TRUE(isolate->heap()->incremental_marking()->IsMajorMarking());
+  ASSERT_TRUE(isolate->isolate_data()->is_shared_marking());
+
+  SetupClientIsolateAndRunCallback([](v8::Isolate* client_isolate,
+                                      Isolate* i_client_isolate) {
+    EXPECT_TRUE(i_client_isolate->isolate_data()->is_shared_marking());
+    EXPECT_TRUE(i_client_isolate->main_thread_local_heap()
+                    ->marking_barrier()
+                    ->is_shared());
+    // Constructing a background LocalHeap on the client while shared
+    // marking is active must also observe the shared marking flag and
+    // activate its shared marking barrier.
+    i_client_isolate->main_thread_local_heap()->ExecuteMainThreadWhileParked(
+        [i_client_isolate]() {
+          LocalHeap bg_local_heap(i_client_isolate->heap(),
+                                  ThreadKind::kBackground);
+          EXPECT_TRUE(bg_local_heap.marking_barrier()->is_shared());
+        });
+  });
+
+  InvokeMajorGC(isolate);
+}
 
 template <typename TMixin>
 class WithEmptySharedHeapFlagsMixin : public TMixin {

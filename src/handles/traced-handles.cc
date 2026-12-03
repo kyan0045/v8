@@ -11,6 +11,7 @@
 #include "include/v8-traced-handle.h"
 #include "src/base/logging.h"
 #include "src/base/platform/memory.h"
+#include "src/base/synchronization-point-support.h"
 #include "src/common/globals.h"
 #include "src/handles/handles.h"
 #include "src/handles/traced-handles-inl.h"
@@ -172,7 +173,6 @@ TracedHandles::~TracedHandles() {
 
 void TracedHandles::Destroy(TracedNodeBlock& node_block, TracedNode& node) {
   DCHECK_IMPLIES(is_marking_, !is_sweeping_on_mutator_thread_);
-  DCHECK_IMPLIES(is_sweeping_on_mutator_thread_, !is_marking_);
   DCHECK(!is_processing_weakness_);
 
   // If sweeping on the mutator thread is running then the handle destruction
@@ -253,7 +253,7 @@ void TracedHandles::Move(TracedNode& from_node, Address** from, Address** to) {
   if (is_marking_) {
     // Write barrier needs to cover node as well as object.
     to_node->set_markbit();
-    WriteBarrier::MarkingFromTracedHandle(to_node->object());
+    WriteBarrier::MarkingFromTracedHandle(isolate_, to_node->object());
   } else if (auto* cpp_heap = GetCppHeapIfUnifiedYoungGC(isolate_)) {
     const bool object_is_young_and_not_yet_recorded =
         !from_node.has_old_host() &&
@@ -583,6 +583,7 @@ class ClearWeaknessProcessor final
 
       const bool should_reset = should_reset_handle_(heap(), node->location());
       if (should_reset) {
+        SYNCHRONIZATION_POINT_TEST_ONLY("ClearWeaknessResetNode");
         FullObjectSlot slot = node->location();
         bool node_cleared = true;
         if constexpr (IsMainThread) {
@@ -602,6 +603,7 @@ class ClearWeaknessProcessor final
           block->SetReprocessing(true);
         }
       } else {
+        SYNCHRONIZATION_POINT_TEST_ONLY("ClearWeaknessUpdateSurvivingNode");
         node->set_weak(false);
         if (visitor_) {
           visitor_->VisitRootPointer(Root::kTracedHandles, nullptr,
@@ -629,7 +631,7 @@ void TracedHandles::ProcessWeakYoungObjects(
 
   auto* heap = isolate_->heap();
   // ResetRoot() below should not trigger allocations in CppGC.
-  auto* cpp_heap = CppHeap::From(heap->cpp_heap());
+  auto* cpp_heap = heap->cpp_heap();
   cpp_heap->EnterDisallowGCScope();
   cpp_heap->EnterNoGCScope();
 

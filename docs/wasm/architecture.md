@@ -24,10 +24,11 @@ Tier 1: Liftoff Baseline Compiler    (src/wasm/baseline/liftoff-compiler.cc)
    │  Single-pass structured-control-flow code generator using an abstract
    │  register/stack value state (LiftoffAssembler::CacheState).
    │  - Emits fast machine code in a single pass (~10-20 MB/s).
-   │  - Decrements per-function tiering_budget_array on calls and loops.
+   │  - Decrements per-function tiering_budget_array at loop back-edges,
+   │    returns, and tail calls.
    │  - Collects call-site type feedback (direct, call_ref, call_indirect)
    │    into WasmTrustedInstanceData::feedback_vectors.
-   ▼  (When tiering_budget reaches 0 -> TriggerTierUp)
+   ▼  (When tiering_budget drops below 0 -> TriggerTierUp)
 Tier 2: Turboshaft Optimizing Tier   (src/wasm/turboshaft-graph-interface.cc)
       (Represented in C++ by ExecutionTier::kTurbofan in src/wasm/wasm-tier.h)
       - TransitiveTypeFeedbackProcessor processes collected feedback.
@@ -39,6 +40,8 @@ Tier 2: Turboshaft Optimizing Tier   (src/wasm/turboshaft-graph-interface.cc)
         and publishes optimized WasmCode into NativeModule.
 ```
 
+For a detailed guide to Liftoff's single-pass decoder interface, `CacheState` register allocation, control-flow merges, stack frame layout, GC safepoints, and debugging/deoptimization invariants, see [liftoff.md](liftoff.md).
+
 > **Note on Naming (`ExecutionTier::kTurbofan`)**: The optimizing compiler for WebAssembly is now **100% Turboshaft** (`compiler::turboshaft::BuildTSGraph` in `src/wasm/turboshaft-graph-interface.cc` and `GenerateWasmCodeFromTurboshaftGraph` in `src/compiler/pipeline.cc`). However, for historical reasons, the C++ enum value in `src/wasm/wasm-tier.h` is still named `ExecutionTier::kTurbofan`.
 
 ### Debugging Tier (`WasmEngine::EnterDebuggingForIsolate`)
@@ -47,7 +50,7 @@ Only Liftoff can generate code with breakpoint support and value inspection side
 When DevTools attaches or a breakpoint is set, `WasmEngine::EnterDebuggingForIsolate(Isolate*)` (`src/wasm/wasm-engine.cc`):
 1. Marks each `NativeModule` in the Isolate as `kDebugging` (`native_module->SetDebugState(kDebugging)`).
 2. Calls `native_module->RemoveCompiledCode(NativeModule::RemoveFilter::kRemoveNonDebugCode)`. This deletes **all** non-debug compiled code in the module (both optimized Turboshaft `kTurbofan` code **and** regular non-debug Liftoff code) and resets the jump tables back to `WasmCompileLazy`.
-3. As functions are subsequently executed or inspected, they are lazily recompiled on demand by Liftoff in `ForDebugging::kForDebugging` mode (generating `DebugSideTable`s and checking breakpoints). When debugging ends, `LeaveDebuggingForIsolate` removes debug code (`kRemoveDebugCode`) and restores normal dynamic tiering.
+3. As functions are subsequently executed, `CompileLazy` (`src/wasm/module-compiler.cc`) recompiles them on demand with Liftoff in `ForDebugging::kForDebugging` mode (emitting trapping-instruction and OOL-trap safepoints, full stack-slot spilling at stack checks, and OSR hooks; `DebugSideTable`s are generated on demand during inspection via `GenerateLiftoffDebugSideTable`, and breakpoints trigger recompilation in `kWithBreakpoints` / `kForStepping` mode via `RecompileLiftoffWithBreakpoints`). If Liftoff bails out (for example due to a missing CPU feature), `CompileLazy` (and `ExecuteCompilationUnits`) falls back to a Turboshaft (`ExecutionTier::kTurbofan`) `WasmCompilationUnit` while keeping `WasmCode::for_debugging() == kForDebugging` so `NativeModule` installs the code in debug state; `WasmCode::is_inspectable()` (`is_liftoff() && for_debugging()`) distinguishes actual inspectable Liftoff debug code from such fallback Turboshaft code. When debugging ends, `LeaveDebuggingForIsolate` removes debug code (`kRemoveDebugCode`) and restores normal dynamic tiering.
 
 ### Code Caching (`WasmSerializer` / `WasmDeserializer`)
 Because Liftoff code depends on runtime instance state and is fast to regenerate on demand, V8's Wasm code caching (`src/wasm/wasm-serialization.{h,cc}`, Used by IndexedDB/HTTP caching in Chromium) serializes only optimized `ExecutionTier::kTurbofan` (Turboshaft) `WasmCode` objects along with module wire bytes. Unserialized functions simply start at `WasmCompileLazy` upon deserialization.
@@ -66,7 +69,7 @@ When `--wasm-inlining` is enabled, Liftoff instruments every `call`, `return_cal
   - **`call_ref` / `call_indirect`**: Transitions from **uninitialized** `(Smi(0), Smi(0))` -> **monomorphic** `(WasmFuncRef / Smi(target), Smi(count))` -> **polymorphic** `(FixedArray of up to kMaxPolymorphism = 4 target/count pairs, Undefined)` -> **megamorphic** `(megamorphic_symbol, Undefined)`.
 
 ### 2. `TransitiveTypeFeedbackProcessor` and `InliningTree`
-When a function's `tiering_budget_array` entry reaches zero (`TriggerTierUp` in `src/wasm/module-compiler.cc`):
+When a function's `tiering_budget_array` entry drops below zero (`TriggerTierUp` in `src/wasm/module-compiler.cc`):
 1. `TransitiveTypeFeedbackProcessor::Process(isolate, trusted_instance_data, func_index)` (`src/wasm/module-compiler.cc`) reads the on-heap `feedback_vectors` (validating bounds with `SBXCHECK` because `feedback_vectors` reside in the untrusted main heap) and converts them into off-heap `CallSiteFeedback` arrays stored in `WasmModule::type_feedback.feedback_for_function`, transitively processing any newly discovered callees. To prevent deopt loops across multiple instances, when `--wasm-deopt` is enabled, new feedback is merged with any previously recorded `CallSiteFeedback` for that function.
 2. Before Turboshaft graph building starts, `InliningTree::CreateRoot` (`src/wasm/inlining-tree.h`) runs `FullyExpand()` using a priority queue ordered by `score() = relative_call_count_ / wire_byte_size_`, greedily marking call sites as `is_inlined()` until `kMaxInlinedCount` (`60`), `kMaxInliningNestingDepth` (`7`), or the wire-byte budget (`SmallEnoughToInline`) is reached.
 3. During `BuildTSGraph`, `TurboshaftGraphBuildingInterface` (`src/wasm/turboshaft-graph-interface.cc`) consults the `InliningTree`:
@@ -76,7 +79,7 @@ When a function's `tiering_budget_array` entry reaches zero (`TriggerTierUp` in 
 ### 3. Wasm Deoptimization (`--wasm-deopt` & `LiftoffFrameDescriptionForDeopt`)
 When an inlined speculative `call_ref` or `call_indirect` encounters a target not seen during profiling:
 - **Deopt Metadata (`WasmDeoptData` and `WasmDeoptView` in `src/wasm/wasm-deopt-data.h`)**: Stored on the optimized `WasmCode`. Each `WasmDeoptEntry` records the `bytecode_offset` in the Wasm wire bytes and a `translation_index` into the shared `FrameTranslations` array describing how to reconstruct the unoptimized frame(s) (including inlined frames).
-- **Reconstructing Liftoff Frames (`LiftoffFrameDescriptionForDeopt`)**: When the deoptimizer (`Deoptimizer::ComputeOutputFrames` in `src/deoptimizer/deoptimizer.cc`) triggers a Wasm deopt, it invokes Liftoff (`GenerateLiftoffCodeForDeopt`) on each frame in the inlining stack to obtain a `LiftoffFrameDescriptionForDeopt` containing the exact `pc_offset` at the `wire_bytes_offset`, `total_frame_size`, `trusted_instance` register, and `std::vector<LiftoffVarState> var_state` (describing which physical register or stack slot Liftoff expects each local and operand stack value to inhabit at that deopt point).
+- **Reconstructing Liftoff Frames (`LiftoffFrameDescriptionForDeopt`)**: When the deoptimizer (`Deoptimizer::ComputeOutputFrames` in `src/deoptimizer/deoptimizer.cc`) triggers a Wasm deopt, it invokes Liftoff (`CompileWithLiftoffAndGetDeoptInfo`) on each frame in the inlining stack to obtain a `LiftoffFrameDescriptionForDeopt` containing the exact `pc_offset` at the `wire_bytes_offset`, `total_frame_size`, `trusted_instance` register, and `std::vector<LiftoffVarState> var_state` (describing which physical register or stack slot Liftoff expects each local and operand stack value to inhabit at that deopt point).
 - The deoptimizer materializes the new Liftoff frames on the stack, updates the function's feedback, and resumes execution in Liftoff right at the failing `call_ref` / `call_indirect`.
 
 ---
@@ -97,7 +100,7 @@ In WasmGC, two recursive type groups (`rec` groups) defined in different modules
 ### 3. On-Heap Object Representations (`src/wasm/wasm-objects.h`)
 | Class | Inheritance | Representation Details |
 |---|---|---|
-| `WasmStruct` | `WasmObject` -> `JSReceiver` | Fields are packed at fixed offsets (`WasmStruct::FieldOffset`) immediately after the 1-word `Map` + 2-word properties/elements `JSReceiver` header. `WasmStruct::BodyDescriptor` consults `WasmStruct::GcSafeType(map)` during GC marking to visit only tagged fields while skipping raw scalar (`i8`/`i16`/`i32`/`i64`/`f32`/`f64`/`v128`) fields. Custom Descriptors also use `WasmCustomMap` (`Map` subclass). |
+| `WasmStruct` | `WasmObject` -> `JSReceiver` | Fields are packed at fixed offsets (`WasmStruct::FieldOffset`) immediately after the 1-word `Map` + 1-word `properties_or_hash` `JSReceiver` header. `WasmStruct::BodyDescriptor` consults `WasmStruct::GcSafeType(map)` during GC marking to visit only tagged fields while skipping raw scalar (`i8`/`i16`/`i32`/`i64`/`f32`/`f64`/`v128`) fields. Custom Descriptors also use `WasmCustomMap` (`Map` subclass). Under `--wasm-custom-descriptors`, `WasmObject`s exposed to JS behave like sealed empty JS objects (with an optional custom prototype). |
 | `WasmArray` | `WasmObject` -> `JSReceiver` | Stores `uint32_t length_` followed by packed elements (1, 2, 4, 8, or 16 bytes, or tagged slots). Shared `WasmArray`s pad their header to 8-byte alignment (`WasmArray::HeaderSize`) to support 64-bit atomic accesses. |
 | `WasmFuncRef` & `WasmInternalFunction` | `HeapObject` / `ExposedTrustedObject` | In-sandbox `WasmFuncRef` holds only a `TrustedPointerMember<WasmInternalFunction>`. The trusted `WasmInternalFunction` lives in `TrustedSpace` and stores the `WasmCodePointer call_target_`, `protected_implicit_arg_` (`WasmTrustedInstanceData` or `WasmImportData`), `function_index_`, and `CanonicalSig*`. |
 | `WasmNull` | `HeapObject` | Dedicated root (`roots.wasm_null()`) representing Wasm `ref.null`. When static roots are enabled (`V8_STATIC_ROOTS_BOOL`), `WasmNull::kSize` is **64 KB**, and its payload pages after the `Map` word are mapped `PROT_NONE` (inaccessible) and registered with the trap handler (`RegisterCoveredMemory`). This allows `struct.get` / `struct.set` on small field offsets (`<= kMaxStructFieldIndexForImplicitNullCheck`) to omit explicit null checks and trap via hardware page fault on `wasm_null`. |
@@ -121,7 +124,7 @@ Raw 64-bit native code pointers are **never** stored in Wasm tables or heap obje
 ### 3. Split Instance Architecture: `WasmInstanceObject` vs `WasmTrustedInstanceData`
 To prevent an attacker who corrupts the in-sandbox JS heap from hijacking linear memory pointers, global buffers, or dispatch tables:
 - **`WasmInstanceObject` (Untrusted, in-sandbox `JSObject`)**: Exposed to JavaScript as `WebAssembly.Instance`. Contains only `module_object_`, `exports_object_`, and a `TrustedPointerMember<WasmTrustedInstanceData> trusted_data_`.
-- **`WasmTrustedInstanceData` (Trusted, in `TrustedSpace`)**: Inherits from `ExposedTrustedObject` (`src/wasm/wasm-objects.h`). Holds all security-critical raw pointers and protected pointers:
+- **`WasmTrustedInstanceData` (Trusted, in `TrustedSpace`)**: Inherits from `ExposedTrustedObject` (`src/wasm/wasm-objects.h`), allocated and preserved across GC compaction with `kDoubleAligned` (8-byte) alignment so hot pointer-sized fields do not straddle a cache-line boundary. Holds all security-critical raw pointers and protected pointers:
   - `memory0_start_` (`uint8_t*`) and `memory0_size_or_address_` (plus `memory_bases_and_sizes_` in `TrustedFixedAddressArray` for multi-memory).
   - `jump_table_start_` (`Address`) and `tiering_budget_array_` (`std::atomic<uint32_t>*`).
   - `dispatch_table0_` (`WasmDispatchTable`), `dispatch_tables_` (`ProtectedFixedArray`), and `dispatch_table_for_imports_` (`WasmDispatchTableForImports`), all allocated in `TrustedSpace` and linked via `ProtectedPointer`s (`ProtectedTaggedMember`).
@@ -133,17 +136,16 @@ To prevent an attacker who corrupts the in-sandbox JS heap from hijacking linear
 
 ### 1. JS-to-Wasm and Wasm-to-JS Wrappers & Inlining (`--wasm-in-js-inlining-body`)
 Calls across the JS/Wasm boundary require ABI adaptation (unboxing/boxing JS values, converting numbers/BigInts/WasmGC references, switching the context/instance register (`rsi` on x64 is `kContextRegister` in JS and `kWasmImplicitArgRegister` in Wasm), and managing `CentralStack` transitions):
-- **`JSToWasmWrapper` (`WasmExportedFunction`)**: Starts with the generic `JSToWasmWrapper` builtin (interpreting the signature via `packed_args_size`) and tiers up (`wrapper_budget_`) to a signature-specialized Turboshaft wrapper (`CompileJSToWasmWrapper` in `src/wasm/wrappers.cc`, cached per `CanonicalTypeIndex` on the Isolate).
-- **`WasmToJSWrapper` (`WasmImportData`)**: Adapts Wasm calls to imported JS callables (`CompileWasmToJSWrapper`).
+- **`JSToWasmWrapper` (`WasmExportedFunction`)**: Starts with the generic `JSToWasmWrapper` builtin (interpreting the signature via `packed_args_size`) and tiers up (`wrapper_budget_`) to a signature-specialized Turboshaft wrapper (`WasmWrapperTSGraphBuilder` in `src/compiler/turboshaft/wasm-wrappers.{h,-inl.h,cc}`, cached per `CanonicalTypeIndex` on the Isolate).
+- **`WasmToJSWrapper` (`WasmImportData`)**: Adapts Wasm calls to imported JS callables (`src/compiler/turboshaft/wasm-wrappers-inl.h`).
 - **JS-to-Wasm Inlining (`--wasm-in-js-inlining` and `--wasm-in-js-inlining-body`)**: When Turboshaft compiles a hot JavaScript function that calls a `WasmExportedFunction`:
   1. `JSInliningHeuristic` inlines the `JSToWasmWrapper` directly into the JS caller (`WasmInJSInliningPhase`).
   2. With `--wasm-in-js-inlining-body` enabled (`src/compiler/turboshaft/wasm-in-js-inlining-phase.cc`), Turboshaft further inlines the **actual Wasm function body** (including small WasmGC struct/array operations and numeric computations) directly into the surrounding JavaScript Turboshaft graph, eliminating the JS-to-Wasm call frame entirely.
 
 ### 2. JavaScript Promise Integration (JSPI) & Stack Switching
-JSPI (`WebAssembly.Suspending` and `WebAssembly.promising`, plus the core Stack Switching `cont` proposal) allows synchronous Wasm code to suspend when calling an asynchronous JS import that returns a `Promise`, and resume when that `Promise` resolves:
-- **Secondary Stacks (`wasm::StackMemory` and `JumpBuffer` in `src/wasm/stacks.h`)**: When a `promising` export is invoked, `WasmSuspend` / stack-switching builtins allocate or reuse an off-heap `StackMemory` (composed of dynamically growable `StackSegment`s when `--wasm-growable-stacks` is enabled) and save the parent stack's `sp`, `fp`, `pc`, and `stack_limit` in `JumpBuffer` (tracking `StackState`: `Active`, `Suspended`, `Inactive`, `Retired` for sandbox safety).
-- **`WasmSuspenderObject` (`ExposedTrustedObject` in `src/wasm/wasm-objects.h`)**: Lives in `TrustedSpace` and tracks the active `StackMemory*`, parent `WasmSuspenderObject`, `promise_`, and `resume_`/`reject_` callbacks (`WasmResumeData`).
-- **Central Stack Switching for JS/Runtime Calls**: While executing on a secondary `StackMemory`, any Wasm-to-JS import call or C++ runtime call switches `sp` back to the Isolate's main OS stack (`CentralStack`, recorded in `StackMemory::StackSwitchInfo`) so JavaScript and C++ code always run on the central stack.
+V8 shares a single off-heap stack-switching engine (`wasm::StackMemory`, `StackPool`, and `JumpBuffer` in `src/wasm/stacks.h`) across two WebAssembly proposals: **JSPI** (`WebAssembly.Suspending` and `WebAssembly.promising`, enabled by default for suspending synchronous Wasm across asynchronous JS `Promise`s) and **WasmFX / Core Stack Switching** (`--wasm-wasmfx`, pure-Wasm typed delimited continuations and effect handlers, compiled by Turboshaft). Suspendable Wasm computations run on pooled, guard-paged secondary stacks (optionally segmented under `--wasm-growable-stacks`), switching `sp` back to the Isolate's main OS stack (`CentralStack`) for any JS or C++ runtime call and synchronizing Windows TEB bounds on native Windows builds.
+
+For the full design, sandbox trade-offs (`WasmSuspenderObject` vs. `WasmContinuationObject`/`WasmStackObject`), frame layouts, and GC/unwinding invariants, see [stack-switching.md](stack-switching.md).
 
 ### 3. Hardware Bounds-Check Trap Handling (`src/trap-handler/`)
 On 64-bit platforms (`x64`, `arm64`, `riscv64`), V8 eliminates explicit bounds-check branches for 32-bit Wasm linear memories (`memory32`):
@@ -171,7 +173,7 @@ On 64-bit platforms (`x64`, `arm64`, `riscv64`), V8 eliminates explicit bounds-c
 | `src/wasm/wasm-objects.{h,cc}` | `WasmInstanceObject`, `WasmTrustedInstanceData`, `WasmDispatchTable`, `WasmStruct`, `WasmArray`, `WasmFuncRef`, `WasmNull`, and `WasmSuspenderObject`. |
 | `src/wasm/wasm-code-manager.{h,cc}` | Off-heap `NativeModule`, `WasmCode`, and `WasmCodeManager`. |
 | `src/wasm/wasm-code-pointer-table.{h,cc}` | Write-protected `WasmCodePointerTable` enforcing forward-edge CFI for indirect Wasm calls. |
-| `src/wasm/wrappers.{h,cc}` | Turboshaft `JSToWasmWrapper` and `WasmToJSWrapper` compilers. |
+| `src/compiler/turboshaft/wasm-wrappers.{h,-inl.h,cc}` | Turboshaft `JSToWasmWrapper`, `WasmToJSWrapper`, and `WasmStackEntryWrapper` compilers. |
 | `src/compiler/turboshaft/wasm-in-js-inlining-phase.{h,cc}` | `WasmInJSInliningPhase` inlining Wasm function bodies directly into JS callers (`--wasm-in-js-inlining-body`). |
-| `src/wasm/stacks.{h,cc}` | `StackMemory`, `StackSegment`, and `JumpBuffer` for JSPI and Wasm stack switching. |
+| `src/wasm/stacks.{h,-inl.h,cc}` | `StackMemory`, `StackSegment`, `StackPool`, and `JumpBuffer` for JSPI and WasmFX stack switching (see [stack-switching.md](stack-switching.md)). |
 | `src/trap-handler/trap-handler.h` | Hardware bounds-check and implicit-null-check trap handler (`RegisterHandlerData`, `RegisterCoveredMemory`, `SetLandingPad`). |

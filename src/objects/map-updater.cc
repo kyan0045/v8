@@ -477,7 +477,13 @@ void MapUpdater::CompleteInobjectSlackTracking(Isolate* isolate,
       int old_visitor_id = Map::GetVisitorId(map);
       int new_unused = map->UnusedPropertyFields() - slack;
 #endif
-      map->set_instance_size(map->InstanceSizeFromSlack(slack));
+      // Synchronize with the concurrent sweeper (see
+      // `LiveObjectRange::iterator::ReadMapAndSize`): if the sweeper observes
+      // this shrunk `instance_size` via an acquire load, a subsequent reload of
+      // an object's map is guaranteed to see any map migration that happened
+      // before slack tracking completed.
+      DCHECK(IsJSObjectMap(map));
+      map->set_instance_size(map->InstanceSizeFromSlack(slack), kReleaseStore);
       map->set_construction_counter(Map::kNoSlackTracking);
       DCHECK_EQ(old_visitor_id, Map::GetVisitorId(map));
       DCHECK_EQ(new_unused, map->UnusedPropertyFields());
@@ -877,6 +883,12 @@ DirectHandle<DescriptorArray> MapUpdater::BuildDescriptorArray() {
     // we'd need to generalize old_details with the root_details here.
     PropertyDetails root_details =
         root_map_->instance_descriptors()->GetDetails(i);
+    DCHECK_EQ(old_details.kind(), root_details.kind());
+    DCHECK_EQ(old_details.location(), root_details.location());
+    DCHECK_IMPLIES(old_details.location() == PropertyLocation::kDescriptor,
+                   EqualImmutableValues(
+                       old_descriptors_->GetStrongValue(i),
+                       root_map_->instance_descriptors()->GetStrongValue(i)));
     DCHECK_EQ(
         old_details.representation().generalize(root_details.representation()),
         root_details.representation());
@@ -1152,9 +1164,9 @@ MapUpdater::State MapUpdater::ConstructNewMap() {
       split_map->instance_descriptors()
               ->enum_cache()
               ->keys()
-              ->ulength()
+              ->length()
               .value() > 0 ||
-      old_descriptors_->enum_cache()->keys()->ulength().value() > 0;
+      old_descriptors_->enum_cache()->keys()->length().value() > 0;
 
   // Deprecated part of the transition tree is no longer reachable, so replace
   // current instance descriptors in the "survived" part of the tree with

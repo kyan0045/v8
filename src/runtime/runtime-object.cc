@@ -240,6 +240,10 @@ RUNTIME_FUNCTION(Runtime_IsDictPropertyConstTrackingEnabled) {
       V8_DICT_PROPERTY_CONST_TRACKING_BOOL);
 }
 
+RUNTIME_FUNCTION(Runtime_IsDictPrototypesEnabled) {
+  return ReadOnlyRoots(isolate).boolean_value(V8_DICT_PROTOTYPES_BOOL);
+}
+
 RUNTIME_FUNCTION(Runtime_AddDictionaryProperty) {
   HandleScope scope(isolate);
   DirectHandle<JSObject> receiver = args.at<JSObject>(0);
@@ -689,7 +693,7 @@ RUNTIME_FUNCTION(Runtime_GetProperty) {
       if (IsDoubleElementsKind(elements_kind)) {
         if (Smi::ToInt(*key_obj) >=
             static_cast<int>(
-                lookup_start_object->elements()->ulength().value())) {
+                lookup_start_object->elements()->length().value())) {
           elements_kind = IsHoleyElementsKind(elements_kind) ? HOLEY_ELEMENTS
                                                              : PACKED_ELEMENTS;
           JSObject::TransitionElementsKind(isolate, lookup_start_object,
@@ -1412,7 +1416,7 @@ Maybe<bool> CollectPrivateMembersFromReceiver(
     }
   }
 
-  uint32_t keys_len = keys->ulength().value();
+  const uint32_t keys_len = keys->length().value();
   for (uint32_t i = 0; i < keys_len; ++i) {
     DirectHandle<Object> obj_key(keys->get(i), isolate);
     Handle<Symbol> symbol(Cast<Symbol>(*obj_key), isolate);
@@ -1495,14 +1499,14 @@ MaybeDirectHandle<Object> Runtime::GetPrivateMember(
     case PrivateMemberType::kPrivateAccessor: {
       // The accessors are collected from the contexts, so there is no need to
       // perform brand checks.
-      auto pair = Cast<AccessorPair>(result.value);
-      if (IsNull(pair->getter())) {
+      DirectHandle<AccessorPair> pair = CheckedCast<AccessorPair>(result.value);
+      Tagged<Object> raw_getter = pair->getter();
+      if (IsNull(raw_getter)) {
         THROW_NEW_ERROR(
             isolate,
             NewError(MessageTemplate::kInvalidPrivateGetterAccess, desc));
       }
-      DCHECK(IsJSFunction(pair->getter()));
-      DirectHandle<JSFunction> getter(Cast<JSFunction>(pair->getter()),
+      DirectHandle<JSFunction> getter(CheckedCast<JSFunction>(raw_getter),
                                       isolate);
       return Execution::Call(isolate, getter, receiver, {});
     }
@@ -1531,15 +1535,15 @@ MaybeDirectHandle<Object> Runtime::SetPrivateMember(
     case PrivateMemberType::kPrivateAccessor: {
       // The accessors are collected from the contexts, so there is no need to
       // perform brand checks.
-      auto pair = Cast<AccessorPair>(result.value);
-      if (IsNull(pair->setter())) {
+      DirectHandle<AccessorPair> pair = CheckedCast<AccessorPair>(result.value);
+      Tagged<Object> raw_setter = pair->setter();
+      if (IsNull(raw_setter)) {
         THROW_NEW_ERROR(
             isolate,
             NewError(MessageTemplate::kInvalidPrivateSetterAccess, desc));
       }
-      DCHECK(IsJSFunction(pair->setter()));
       DirectHandle<Object> args[] = {value};
-      DirectHandle<JSFunction> setter(Cast<JSFunction>(pair->setter()),
+      DirectHandle<JSFunction> setter(CheckedCast<JSFunction>(raw_setter),
                                       isolate);
       return Execution::Call(isolate, setter, receiver, base::VectorOf(args));
     }
@@ -1602,17 +1606,19 @@ RUNTIME_FUNCTION(Runtime_SetPrivateMember) {
 RUNTIME_FUNCTION(Runtime_LoadPrivateSetter) {
   HandleScope scope(isolate);
   DCHECK_EQ(args.length(), 1);
-  DirectHandle<AccessorPair> pair = args.at<AccessorPair>(0);
-  DCHECK(IsJSFunction(pair->setter()));
-  return pair->setter();
+  DirectHandle<AccessorPair> pair = CheckedCast<AccessorPair>(args.at(0));
+  Tagged<Object> setter = pair->setter();
+  CHECK(IsJSFunction(setter));
+  return setter;
 }
 
 RUNTIME_FUNCTION(Runtime_LoadPrivateGetter) {
   HandleScope scope(isolate);
   DCHECK_EQ(args.length(), 1);
-  DirectHandle<AccessorPair> pair = args.at<AccessorPair>(0);
-  DCHECK(IsJSFunction(pair->getter()));
-  return pair->getter();
+  DirectHandle<AccessorPair> pair = CheckedCast<AccessorPair>(args.at(0));
+  Tagged<Object> getter = pair->getter();
+  CHECK(IsJSFunction(getter));
+  return getter;
 }
 
 RUNTIME_FUNCTION(Runtime_CreatePrivateAccessors) {
@@ -1782,6 +1788,9 @@ RUNTIME_FUNCTION(Runtime_CheckFastIterableToListPrototype) {
   // Switch prototype to fast mode in order to ensure that constness tracking
   // will invalidate the prototype's validity cell in case of modification.
   JSObject::MakePrototypesFast(prototype, kStartAtReceiver, isolate);
+  if (!V8_DICT_PROTOTYPES_BOOL && !prototype->HasFastProperties()) {
+    return ReadOnlyRoots(isolate).false_value();
+  }
 
   // 1. Check if the prototype has expected [Symbol.iterator] property (kData
   // and kConst).
@@ -1862,8 +1871,8 @@ RUNTIME_FUNCTION(Runtime_CheckFastIterableToListPrototype) {
     //  - <name, intrinsic marker, property details, property value>
     //    (intrinsic data property).
     // See ApiNatives::AddDataProperty()/AddAccessorProperty() for details.
-    int properties_length = properties->length();
-    for (int i = 0; i < properties_length;) {
+    const uint32_t properties_length = properties->length().value();
+    for (uint32_t i = 0; i < properties_length;) {
       Tagged<Name> name = Cast<Name>(properties->get(i++));
       Tagged<Object> intrinsic_marker_or_details = properties->get(i++);
       if (IsSmi(intrinsic_marker_or_details)) {

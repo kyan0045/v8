@@ -102,9 +102,11 @@ class V8_EXPORT_PRIVATE StackMemory
     current_cont_ = cont;
     contains_only_old_pointers_ = false;
   }
-  void set_stack_obj(Tagged<WasmStackObject> stack) { stack_obj_ = stack; }
+  void set_stack_obj(Tagged<WasmStackObject> stack) {
+    stack_obj_ = stack;
+    contains_only_old_pointers_ = false;
+  }
   Tagged<WasmStackObject> stack_obj() { return stack_obj_; }
-  bool IsValidContinuation(Tagged<WasmContinuationObject> cont);
   JumpBuffer* jmpbuf() { return &jmpbuf_; }
   bool Contains(Address addr) const {
     if (!owned_) {
@@ -122,6 +124,7 @@ class V8_EXPORT_PRIVATE StackMemory
   }
   int id() { return id_; }
   bool IsActive() { return jmpbuf_.state == JumpBuffer::Active; }
+  bool IsCentral() const { return !owned_; }
   void set_index(size_t index) { index_ = index; }
   size_t index() { return index_; }
   size_t allocated_size() {
@@ -150,6 +153,18 @@ class V8_EXPORT_PRIVATE StackMemory
   bool Grow(Address parent_frame_fp, size_t min_size);
   Address Shrink();
   void ShrinkTo(Address stack_address);
+
+  // Manage OS thread stack bounds (e.g. Windows TEB StackBase/StackLimit)
+  // across central and secondary stack switches.
+#if V8_OS_WIN && !defined(USE_SIMULATOR)
+  void SwitchStackBoundsFromCentral();
+  void SetCurrentThreadStackBounds();
+  static void RestoreCentralStackBounds();
+#else
+  void SwitchStackBoundsFromCentral() { DCHECK(owned_); }
+  void SetCurrentThreadStackBounds() { DCHECK(owned_); }
+  static void RestoreCentralStackBounds() {}
+#endif
   bool contains_only_old_pointers() const {
     return contains_only_old_pointers_;
   }
@@ -197,7 +212,10 @@ class V8_EXPORT_PRIVATE StackMemory
     stack_switch_info_.source_fp = kNullAddress;
   }
 
-  void set_func_ref(Tagged<WasmFuncRef> func_ref) { func_ref_ = func_ref; }
+  void set_func_ref(Tagged<WasmFuncRef> func_ref) {
+    func_ref_ = func_ref;
+    contains_only_old_pointers_ = false;
+  }
   Tagged<WasmFuncRef> func_ref() const { return func_ref_; }
   static int func_ref_offset() { return OFFSET_OF(StackMemory, func_ref_); }
 
@@ -234,6 +252,9 @@ class V8_EXPORT_PRIVATE StackMemory
   }
   constexpr static uint32_t signature_id_offset() {
     return OFFSET_OF(StackMemory, signature_id_);
+  }
+  constexpr static uint32_t stack_obj_offset() {
+    return OFFSET_OF(StackMemory, stack_obj_);
   }
   CanonicalTypeIndex signature_id() { return signature_id_; }
   void set_signature_id(CanonicalTypeIndex id) { signature_id_ = id; }
@@ -277,6 +298,7 @@ class V8_EXPORT_PRIVATE StackMemory
   // Overload to represent a view of the libc stack.
   StackMemory(uint8_t* limit, size_t size);
 
+  Address ShrinkSegment();
   void IterateWasmFXRoots(v8::internal::RootVisitor* v);
 
   uint8_t* limit_;
@@ -300,8 +322,9 @@ class V8_EXPORT_PRIVATE StackMemory
   Tagged<WasmContinuationObject> current_cont_ = {};
   Tagged<WasmFuncRef> func_ref_ = {};
   Tagged<WasmStackObject> stack_obj_ = {};
-  // Param type vector, to know which bound arguments are references and need to
-  // be visited by the GC. The memory is owned by the type canonicalizer.
+  // Param type vector, populated lazily on first {cont.bind} with >0 args
+  // (or {cont.new}) to know which bound arguments are references and need to be
+  // visited by the GC. The memory is owned by the type canonicalizer.
   base::Vector<const CanonicalValueType> param_types_;
   Address arg_buffer_ = kNullAddress;
   int num_bound_args_ = 0;

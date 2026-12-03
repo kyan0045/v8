@@ -5,6 +5,7 @@
 #ifndef V8_RUNTIME_RUNTIME_H_
 #define V8_RUNTIME_RUNTIME_H_
 
+#include <iosfwd>
 #include <memory>
 
 #include "include/v8-maybe.h"
@@ -21,8 +22,6 @@ namespace internal {
 //    * %#name, which is always a runtime call.
 //    * (optionally) %_#name, which can be inlined or just a runtime call, the
 //      compiler in question decides.
-//
-// * IntrinsicTypes are Runtime::RUNTIME and Runtime::INLINE, respectively.
 //
 // * IDs are Runtime::k##name and Runtime::kInline##name, respectively.
 //
@@ -72,16 +71,15 @@ constexpr bool CanTriggerGC(T... properties) {
   F(AtomicsXor, 3, 1)                                  \
   F(SetAllowAtomicsWait, 1, 1)
 
-#define FOR_EACH_INTRINSIC_BIGINT(F, I)                               \
-  F(BigIntCompareToNumber, 3, 1)                                      \
-  F(BigIntCompareToString, 3, 1)                                      \
-  F(BigIntEqualToBigInt, 2, 1, RuntimeCallProperty::kCannotTriggerGC) \
-  F(BigIntEqualToNumber, 2, 1)                                        \
-  F(BigIntEqualToString, 2, 1)                                        \
-  F(BigIntExponentiate, 2, 1)                                         \
-  F(BigIntToNumber, 1, 1)                                             \
-  F(BigIntUnaryOp, 2, 1)                                              \
-  F(ToBigInt, 1, 1)                                                   \
+#define FOR_EACH_INTRINSIC_BIGINT(F, I) \
+  F(BigIntCompareToNumber, 3, 1)        \
+  F(BigIntCompareToString, 3, 1)        \
+  F(BigIntEqualToNumber, 2, 1)          \
+  F(BigIntEqualToString, 2, 1)          \
+  F(BigIntExponentiate, 2, 1)           \
+  F(BigIntToNumber, 1, 1)               \
+  F(BigIntUnaryOp, 2, 1)                \
+  F(ToBigInt, 1, 1)                     \
   F(ToBigIntConvertNumber, 1, 1)
 
 #define FOR_EACH_THROWING_INTRINSIC_CLASSES(F, I) \
@@ -635,6 +633,7 @@ constexpr bool CanTriggerGC(T... properties) {
   F(IsConcatSpreadableProtector, 0, 1)                                   \
   F(IsConcurrentRecompilationSupported, 0, 1)                            \
   F(IsDictPropertyConstTrackingEnabled, 0, 1)                            \
+  F(IsDictPrototypesEnabled, 0, 1)                                       \
   F(IsEfficiencyModeEnabled, 0, 1)                                       \
   F(IsInPlaceInternalizableString, 1, 1)                                 \
   F(IsInternalizedString, 1, 1)                                          \
@@ -695,7 +694,7 @@ constexpr bool CanTriggerGC(T... properties) {
   F(WaitForBackgroundOptimization, 0, 1)                                 \
   F(WaitUntilBlocked, 2, 1)                                              \
   I(DeoptimizeNow, 0, 1)                                                 \
-  F(LeakHole, 0, 1)                                                      \
+  F(LeakHole, -1 /* 0 || 1 */, 1)                                        \
   F(GetHoleNaNLower, 0, 1)                                               \
   F(GetHoleNaNUpper, 0, 1)                                               \
   F(GetHoleNaN, 0, 1)                                                    \
@@ -966,19 +965,16 @@ class Runtime : public AllStatic {
       FOR_EACH_INLINE_INTRINSIC(COUNT);
 #undef COUNT
 
-  enum IntrinsicType { RUNTIME, INLINE };
-
   // Intrinsic function descriptor.
-  struct Function {
-    FunctionId function_id;
-    IntrinsicType intrinsic_type;
+  struct V8_EXPORT_PRIVATE Function {
+    FunctionId function_id() const;
     // The JS name of the function.
-    const char* name;
+    const char* name() const;
 
-    // For RUNTIME functions, this is the C++ entry point.
-    // For INLINE functions this is the C++ entry point of the fall back.
-    Address entry;
+    // The C++ entry point.
+    Address entry() const;
 
+    uint16_t name_offset;
     // The number of arguments expected. nargs is -1 if the function takes
     // a variable number of arguments.
     int8_t nargs;
@@ -997,7 +993,48 @@ class Runtime : public AllStatic {
   // to its caller normally, i.e. whether it'll always raise an exception.
   // More specifically: The C++ implementation returns the Heap::exception
   // sentinel, always.
-  static bool IsNonReturning(FunctionId id);
+  static constexpr bool IsNonReturning(FunctionId id) {
+    switch (id) {
+      case Runtime::kThrowUnsupportedSuperError:
+      case Runtime::kThrowConstructorNonCallableError:
+      case Runtime::kThrowStaticPrototypeError:
+      case Runtime::kThrowSuperAlreadyCalledError:
+      case Runtime::kThrowSuperNotCalled:
+      case Runtime::kReThrow:
+      case Runtime::kReThrowWithMessage:
+      case Runtime::kThrow:
+      case Runtime::kThrowTargetNonFunction:
+      case Runtime::kThrowCalledNonCallable:
+      case Runtime::kThrowConstructedNonConstructable:
+      case Runtime::kThrowConstructorReturnedNonObject:
+      case Runtime::kThrowInvalidStringLength:
+      case Runtime::kThrowInvalidTypedArrayAlignment:
+      case Runtime::kThrowIteratorError:
+      case Runtime::kThrowIteratorResultNotAnObject:
+      case Runtime::kThrowThrowMethodMissing:
+      case Runtime::kThrowSymbolIteratorInvalid:
+      case Runtime::kThrowNotConstructor:
+      case Runtime::kThrowRangeError:
+      case Runtime::kThrowReferenceError:
+      case Runtime::kThrowAccessedUninitializedVariable:
+      case Runtime::kThrowStackOverflow:
+      case Runtime::kThrowSymbolAsyncIteratorInvalid:
+      case Runtime::kThrowTypeError:
+      case Runtime::kThrowConstAssignError:
+      case Runtime::kThrowExpectAnObjectWithUsing:
+      case Runtime::kThrowSuppressedErrorAtDisposal:
+      case Runtime::kTerminateExecution:
+#if V8_ENABLE_WEBASSEMBLY
+      case Runtime::kThrowWasmError:
+      case Runtime::kThrowWasmStackOverflow:
+      case Runtime::kThrowWasmJSPISuspendError:
+      case Runtime::kThrowWasmFXSuspendError:
+#endif  // V8_ENABLE_WEBASSEMBLY
+        return true;
+      default:
+        return false;
+    }
+  }
 
   // Check if a runtime function with the given {id} may trigger a heap
   // allocation.
@@ -1005,6 +1042,10 @@ class Runtime : public AllStatic {
 
   // Check if a runtime function with the given {id} is enabled for fuzzing.
   static bool IsEnabledForFuzzing(FunctionId id);
+
+  // Print all runtime functions enabled for fuzzing under the current flag
+  // configuration, one "%<name>(<nargs>)" per line (sorted by name).
+  V8_EXPORT_PRIVATE static void PrintFuzzingNatives(std::ostream& os);
 
   // Get the intrinsic function with the given name.
   static const Function* FunctionForName(const unsigned char* name, int length);
@@ -1015,8 +1056,8 @@ class Runtime : public AllStatic {
   // Get the intrinsic function with the given function entry address.
   static const Function* FunctionForEntry(Address ref);
 
-  // Get the runtime intrinsic function table.
-  static const Function* RuntimeFunctionTable(Isolate* isolate);
+  // Get the runtime intrinsic function entry table.
+  static const Address* RuntimeFunctionTable(Isolate* isolate);
 
   V8_EXPORT_PRIVATE V8_WARN_UNUSED_RESULT static Maybe<bool>
   DeleteObjectProperty(Isolate* isolate, DirectHandle<JSReceiver> receiver,
@@ -1112,12 +1153,12 @@ class RuntimeState {
   }
 #endif
 
-  Runtime::Function* redirected_intrinsic_functions() {
+  Address* redirected_intrinsic_functions() {
     return redirected_intrinsic_functions_.get();
   }
 
   void set_redirected_intrinsic_functions(
-      Runtime::Function* redirected_intrinsic_functions) {
+      Address* redirected_intrinsic_functions) {
     redirected_intrinsic_functions_.reset(redirected_intrinsic_functions);
   }
 
@@ -1128,7 +1169,7 @@ class RuntimeState {
   unibrow::Mapping<unibrow::ToLowercase, 128> to_lower_mapping_;
 #endif
 
-  std::unique_ptr<Runtime::Function[]> redirected_intrinsic_functions_;
+  std::unique_ptr<Address[]> redirected_intrinsic_functions_;
 
   friend class Isolate;
   friend class Runtime;

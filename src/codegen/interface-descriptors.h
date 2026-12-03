@@ -156,7 +156,6 @@ namespace internal {
   V(StringSubstring)                                            \
   V(SuspendGeneratorBaseline)                                   \
   V(TypeConversion)                                             \
-  V(TypeConversion_Baseline)                                    \
   V(TypeConversionNoContext)                                    \
   V(Typeof)                                                     \
   V(UnaryOp_Baseline)                                           \
@@ -978,13 +977,12 @@ class WasmFXSuspendDescriptor final
     : public StaticCallInterfaceDescriptor<WasmFXSuspendDescriptor> {
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
-  DEFINE_RESULT_AND_PARAMETERS(1, kTag, kContinuation, kArgBuffer, kSig)
+  DEFINE_RESULT_AND_PARAMETERS(1, kTagIndex, kContinuation, kArgBuffer)
   DEFINE_RESULT_AND_PARAMETER_TYPES(
       MachineType::IntPtr(),         // Result: arg buffer
-      MachineType::TaggedPointer(),  // Param 0: tag.
+      MachineType::IntPtr(),         // Param 0: tag index.
       MachineType::TaggedPointer(),  // Param 1: continuation.
-      MachineType::IntPtr(),         // Param 2: arg buffer.
-      MachineType::Int32())          // Param 3: canonical sig index.
+      MachineType::IntPtr())         // Param 2: arg buffer.
   DECLARE_DESCRIPTOR(WasmFXSuspendDescriptor)
 
   static constexpr bool kNoStackScan = true;
@@ -996,11 +994,11 @@ class WasmFXSwitchDescriptor final
     : public StaticCallInterfaceDescriptor<WasmFXSwitchDescriptor> {
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
-  DEFINE_RESULT_AND_PARAMETERS(1, kTag, kContinuation, kTargetStack, kArgBuffer,
-                               kSig)
+  DEFINE_RESULT_AND_PARAMETERS(1, kTagIndex, kContinuation, kTargetStack,
+                               kArgBuffer, kSig)
   DEFINE_RESULT_AND_PARAMETER_TYPES(
       MachineType::IntPtr(),         // Result: arg buffer
-      MachineType::TaggedPointer(),  // Param 0: tag.
+      MachineType::IntPtr(),         // Param 0: tag index.
       MachineType::TaggedPointer(),  // Param 1: continuation.
       MachineType::IntPtr(),         // Param 2: target stack.
       MachineType::IntPtr(),         // Param 3: arg buffer.
@@ -1788,16 +1786,6 @@ class TypeConversionNoContextDescriptor final
   DECLARE_DESCRIPTOR(TypeConversionNoContextDescriptor)
 
   static constexpr auto registers();
-};
-
-class TypeConversion_BaselineDescriptor final
-    : public StaticCallInterfaceDescriptor<TypeConversion_BaselineDescriptor> {
- public:
-  INTERNAL_DESCRIPTOR()
-  SANDBOXING_MODE(kSandboxed)
-  DEFINE_PARAMETERS_NO_CONTEXT(kArgument, kSlot)
-  DEFINE_PARAMETER_TYPES(MachineType::AnyTagged(), MachineType::UintPtr())
-  DECLARE_DESCRIPTOR(TypeConversion_BaselineDescriptor)
 };
 
 class SingleParameterOnStackDescriptor final
@@ -2634,13 +2622,11 @@ class BaselineLeaveFrameDescriptor
  public:
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
-  DEFINE_PARAMETERS_NO_CONTEXT(kParamsSize, kWeight)
-  DEFINE_PARAMETER_TYPES(MachineType::Int32(),  // kParamsSize
-                         MachineType::Int32())  // kWeight
+  DEFINE_PARAMETERS_NO_CONTEXT(kParamsSize)
+  DEFINE_PARAMETER_TYPES(MachineType::Int32())  // kParamsSize
   DECLARE_DESCRIPTOR(BaselineLeaveFrameDescriptor)
 
   static constexpr inline Register ParamsSizeRegister();
-  static constexpr inline Register WeightRegister();
 
   static constexpr inline auto registers();
 };
@@ -2650,14 +2636,13 @@ class OnStackReplacementDescriptor
  public:
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
-  DEFINE_PARAMETERS(kMaybeTargetCode, kExpectedParameterCount)
-  DEFINE_PARAMETER_TYPES(
-      MachineType::AnyTagged(),     // kMaybeTargetCode
-      MachineType::TaggedSigned())  // kExpectedParameterCount
+  DEFINE_PARAMETERS(kMaybeTargetCode, kExpectedOsrOffset)
+  DEFINE_PARAMETER_TYPES(MachineType::AnyTagged(),     // kMaybeTargetCode
+                         MachineType::TaggedSigned())  // kExpectedOsrOffset
   DECLARE_DESCRIPTOR(OnStackReplacementDescriptor)
 
   static constexpr inline Register MaybeTargetCodeRegister();
-  static constexpr inline Register ExpectedParameterCountRegister();
+  static constexpr inline Register ExpectedOsrOffsetRegister();
 
   static constexpr inline auto registers();
 };
@@ -2806,11 +2791,9 @@ class SuspendGeneratorBaselineDescriptor final
  public:
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
-  DEFINE_PARAMETERS_NO_CONTEXT(kGeneratorObject, kSuspendId, kBytecodeOffset,
-                               kRegisterCount)
+  DEFINE_PARAMETERS_NO_CONTEXT(kGeneratorObject, kSuspendId, kRegisterCount)
   DEFINE_PARAMETER_TYPES(MachineType::AnyTagged(),  // kGeneratorObject
                          MachineType::IntPtr(),     // kSuspendId
-                         MachineType::IntPtr(),     // kBytecodeOffset
                          MachineType::IntPtr(),     // kRegisterCount
   )
   DECLARE_DESCRIPTOR(SuspendGeneratorBaselineDescriptor)

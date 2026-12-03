@@ -6,7 +6,9 @@
 // Flags: --no-memory-pool --no-parallel-compaction --max-old-space-size=2054
 
 const kChunkMask = ~0x3ffff;
-const kNotNormalOldPageMask = 0x98;
+const kMemoryChunkFlags = Sandbox.getMetadata().memoryChunkFlags;
+const kNotNormalOldPageMask =
+    kMemoryChunkFlags.FROM_PAGE | kMemoryChunkFlags.TO_PAGE;
 
 const mem = new DataView(new Sandbox.MemoryView(0, 0x100000000));
 const pageOf = obj => Sandbox.getAddressOf(obj) & kChunkMask;
@@ -17,7 +19,8 @@ const kDoubleLengthOffset = Sandbox.getFieldOffset(
 
 function workerCode() {
   const kSyncPoint = 'ConcurrentMarkerMajorBgThread';
-  const kEvacuationCandidateFlag = 0x100;
+  const kEvacuationCandidateFlag =
+      Sandbox.getMetadata().memoryChunkFlags.EVACUATION_CANDIDATE;
 
   onmessage = function({data: {pages, capacityField}}) {
     const mem = new DataView(new Sandbox.MemoryView(0, 0x100000000));

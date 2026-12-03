@@ -92,7 +92,6 @@ class BreakLocation {
 
   int generator_suspend_id() { return generator_suspend_id_; }
   int position() const { return position_; }
-  int code_offset() const { return code_offset_; }
 
   debug::BreakLocationType type() const;
 
@@ -348,8 +347,7 @@ class V8_EXPORT_PRIVATE Debug {
   void DiscardAllBaselineCode();
 
   void DeoptimizeFunction(DirectHandle<SharedFunctionInfo> shared);
-  void PrepareFunctionForDebugExecution(
-      DirectHandle<SharedFunctionInfo> shared);
+  void PrepareFunctionForDebugExecution(DirectHandle<DebugInfo> debug_info);
   void InstallDebugBreakTrampoline();
   bool GetPossibleBreakpoints(Handle<Script> script, int start_position,
                               int end_position, bool restrict_to_function,
@@ -365,9 +363,11 @@ class V8_EXPORT_PRIVATE Debug {
 
   void SetDebugDelegate(debug::DebugDelegate* delegate);
 
-  // Returns whether the operation succeeded.
-  bool EnsureBreakInfo(Handle<SharedFunctionInfo> shared);
-  bool CreateBreakInfo(DirectHandle<SharedFunctionInfo> shared);
+  // Returns whether the operation succeeded and returns the debug info.
+  MaybeHandle<DebugInfo> EnsureBreakInfo(Handle<SharedFunctionInfo> shared);
+  MaybeHandle<DebugInfo> CreateBreakInfo(
+      DirectHandle<SharedFunctionInfo> shared,
+      MaybeHandle<DebugInfo> maybe_debug_info = {});
   Handle<DebugInfo> GetOrCreateDebugInfo(
       DirectHandle<SharedFunctionInfo> shared);
 
@@ -381,7 +381,8 @@ class V8_EXPORT_PRIVATE Debug {
 
   Handle<SharedFunctionInfo> FindClosestSharedFunctionInfoFromPosition(
       int position, Handle<Script> script,
-      Handle<SharedFunctionInfo> outer_shared);
+      Handle<SharedFunctionInfo> outer_shared,
+      Handle<DebugInfo> outer_debug_info);
 
   bool FindSharedFunctionInfosIntersectingRange(
       Handle<Script> script, int start_position, int end_position,
@@ -445,6 +446,7 @@ class V8_EXPORT_PRIVATE Debug {
   inline bool needs_check_on_function_call() const {
     return hook_on_function_call_;
   }
+  bool IsResumeGeneratorCheckFlagConsistent() const;
 
   void set_break_points_active(bool v) { break_points_active_ = v; }
   bool break_points_active() const { return break_points_active_; }
@@ -553,6 +555,7 @@ class V8_EXPORT_PRIVATE Debug {
   void UpdateDebugInfosForExecutionMode();
   void UpdateState();
   void UpdateHookOnFunctionCall();
+  void UpdateResumeGeneratorCheckFlag();
   void Unload();
 
   // Return the number of virtual frames below debugger entry.
@@ -563,9 +566,8 @@ class V8_EXPORT_PRIVATE Debug {
            isolate_->debug_execution_mode() == DebugInfo::kSideEffects;
   }
 
-  void clear_suspended_generator() {
-    thread_local_.suspended_generator_ = Smi::zero();
-  }
+  void set_suspended_generator(Tagged<JSGeneratorObject> generator);
+  void clear_suspended_generator();
 
   bool has_suspended_generator() const {
     return thread_local_.suspended_generator_ != Smi::zero();
@@ -605,8 +607,6 @@ class V8_EXPORT_PRIVATE Debug {
   void ActivateStepOut(StackFrame* frame);
   bool IsBreakOnInstrumentation(Handle<DebugInfo> debug_info,
                                 const BreakLocation& location);
-  bool IsBreakOnDebuggerStatement(DirectHandle<SharedFunctionInfo> function,
-                                  const BreakLocation& location);
   MaybeHandle<FixedArray> CheckBreakPoints(Handle<DebugInfo> debug_info,
                                            BreakLocation* location,
                                            bool* has_break_points);
@@ -643,7 +643,7 @@ class V8_EXPORT_PRIVATE Debug {
 
   // Debugger is active, i.e. there is a debug event listener attached.
   // This field is atomic because background compilation jobs can read it
-  // through Isolate::NeedsDetailedOptimizedCodeLineInfo.
+  // through Isolate::NeedsSourcePositionTables.
   std::atomic<bool> is_active_;
   // Debugger needs to be notified on every new function call.
   // Used for stepping and read-only checks

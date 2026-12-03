@@ -43,7 +43,6 @@ class DebugScriptScopeInfo;
 class DeoptimizationData;
 class DeoptimizationLiteralArray;
 class DictionaryTemplateInfo;
-class EmbedderDataArray;
 class EnumCache;
 class ErrorStackData;
 class Expression;
@@ -100,7 +99,7 @@ struct WasmElemSegment;
 class WasmWrapperHandle;
 class WasmValue;
 enum class OnResume : int;
-enum Suspend : int;
+enum Suspend : uint8_t;
 enum Promise : int;
 struct CanonicalTypeIndex;
 class CanonicalValueType;
@@ -184,9 +183,6 @@ class V8_EXPORT_PRIVATE Factory : public FactoryBase<Factory> {
       DirectHandle<SharedFunctionInfo> shared,
       DirectHandle<ClosureFeedbackCellArray> closure_feedback_cell_array,
       DirectHandle<FeedbackCell> parent_feedback_cell);
-
-  // Allocates a clean embedder data array with given capacity.
-  DirectHandle<EmbedderDataArray> NewEmbedderDataArray(int length);
 
   Handle<TurboshaftWord32RangeType> NewTurboshaftWord32RangeType(
       uint32_t from, uint32_t to, AllocationType allocation);
@@ -878,8 +874,10 @@ class V8_EXPORT_PRIVATE Factory : public FactoryBase<Factory> {
       DirectHandle<WasmInternalFunction> internal_function,
       DirectHandle<Map> rtt);
   DirectHandle<WasmCapiFunctionData> NewWasmCapiFunctionData(
-      Address call_target, DirectHandle<CppGCManagedBase> embedder_data,
-      DirectHandle<Map> rtt, const wasm::CanonicalSig* sig);
+      Address callback,
+      MaybeDirectHandle<TrustedManaged<wasm::WasmWrapperHandle>> wrapper_handle,
+      DirectHandle<CppGCManagedBase> embedder_data, DirectHandle<Map> rtt,
+      const wasm::CanonicalSig* sig);
   DirectHandle<WasmExportedFunctionData> NewWasmExportedFunctionData(
       DirectHandle<WasmTrustedInstanceData> instance_data,
       DirectHandle<WasmFuncRef> func_ref,
@@ -978,6 +976,10 @@ class V8_EXPORT_PRIVATE Factory : public FactoryBase<Factory> {
                                        size_t byte_offset, size_t length,
                                        bool is_length_tracking = false);
 
+  MaybeHandle<JSTypedArray> NewJSTypedArrayWithData(ExternalArrayType type,
+                                                    const uint8_t* data,
+                                                    size_t length);
+
   Handle<JSDataViewOrRabGsabDataView> NewJSDataViewOrRabGsabDataView(
       DirectHandle<JSArrayBuffer> buffer, size_t byte_offset,
       size_t byte_length, bool is_length_tracking = false);
@@ -1072,23 +1074,6 @@ class V8_EXPORT_PRIVATE Factory : public FactoryBase<Factory> {
                     base::VectorOf<DirectHandle<Object>>({args...}));
   }
 
-  // https://tc39.es/proposal-shadowrealm/#sec-create-type-error-copy
-  DirectHandle<JSObject> ShadowRealmNewTypeErrorCopy(
-      DirectHandle<Object> original, MessageTemplate template_index,
-      base::Vector<const DirectHandle<Object>> args);
-
-  template <typename... Args>
-  DirectHandle<JSObject> ShadowRealmNewTypeErrorCopy(
-      DirectHandle<Object> original, MessageTemplate template_index,
-      Args... args)
-    requires(
-        std::conjunction_v<std::is_convertible<Args, DirectHandle<Object>>...>)
-  {
-    return ShadowRealmNewTypeErrorCopy(
-        original, template_index,
-        base::VectorOf<DirectHandle<Object>>({args...}));
-  }
-
 #define DECLARE_ERROR(NAME)                                                  \
   Handle<JSObject> New##NAME(MessageTemplate template_index,                 \
                              base::Vector<const DirectHandle<Object>> args); \
@@ -1162,8 +1147,6 @@ class V8_EXPORT_PRIVATE Factory : public FactoryBase<Factory> {
   Handle<LoadHandler> NewLoadHandler(
       int data_count, AllocationType allocation = AllocationType::kOld);
   Handle<StoreHandler> NewStoreHandler(int data_count);
-  DirectHandle<MegaDomHandler> NewMegaDomHandler(
-      MaybeObjectDirectHandle accessor, MaybeObjectDirectHandle context);
 
   // Creates a new FixedArray that holds the data associated with the
   // atom regexp and stores it in the regexp.
@@ -1173,33 +1156,33 @@ class V8_EXPORT_PRIVATE Factory : public FactoryBase<Factory> {
                          JSRegExp::Flags flags,
                          DirectHandle<String> match_pattern);
 
-  // Creates a new FixedArray that holds the data associated with the
-  // irregexp regexp and stores it in the regexp.
-  void SetRegExpIrregexpData(DirectHandle<JSRegExp> regexp,
-                             DirectHandle<String> original_source,
-                             DirectHandle<String> escaped_source,
-                             JSRegExp::Flags flags, int capture_count,
-                             uint32_t backtrack_limit, uint32_t bit_field);
+  // Creates a new IrRegExpData associated with the irregexp regexp and stores
+  // it in the regexp.
+  void SetRegExpIrregexpData(
+      DirectHandle<JSRegExp> regexp, DirectHandle<String> original_source,
+      DirectHandle<String> escaped_source, JSRegExp::Flags flags,
+      int capture_count, uint32_t backtrack_limit, uint32_t bit_field,
+      DirectHandle<TrustedFixedArray> capture_name_map = {});
 
-  // Creates a new FixedArray that holds the data associated with the
-  // experimental regexp and stores it in the regexp.
-  void SetRegExpExperimentalData(DirectHandle<JSRegExp> regexp,
-                                 DirectHandle<String> original_source,
-                                 DirectHandle<String> escaped_source,
-                                 JSRegExp::Flags flags, int capture_count);
+  // Creates a new IrRegExpData associated with the experimental regexp and
+  // stores it in the regexp.
+  void SetRegExpExperimentalData(
+      DirectHandle<JSRegExp> regexp, DirectHandle<String> original_source,
+      DirectHandle<String> escaped_source, JSRegExp::Flags flags,
+      int capture_count, DirectHandle<TrustedFixedArray> capture_name_map = {});
 
   DirectHandle<RegExpData> NewAtomRegExpData(
       DirectHandle<String> original_source, DirectHandle<String> escaped_source,
       JSRegExp::Flags flags, DirectHandle<String> pattern);
-  DirectHandle<RegExpData> NewIrRegExpData(DirectHandle<String> original_source,
-                                           DirectHandle<String> escaped_source,
-                                           JSRegExp::Flags flags,
-                                           int capture_count,
-                                           uint32_t backtrack_limit,
-                                           uint32_t bit_field);
+  DirectHandle<RegExpData> NewIrRegExpData(
+      DirectHandle<String> original_source, DirectHandle<String> escaped_source,
+      JSRegExp::Flags flags, int capture_count, uint32_t backtrack_limit,
+      uint32_t bit_field,
+      DirectHandle<TrustedFixedArray> capture_name_map = {});
   DirectHandle<RegExpData> NewExperimentalRegExpData(
       DirectHandle<String> original_source, DirectHandle<String> escaped_source,
-      JSRegExp::Flags flags, int capture_count);
+      JSRegExp::Flags flags, int capture_count,
+      DirectHandle<TrustedFixedArray> capture_name_map = {});
 
   // Returns the value for a known global constant (a property of the global
   // object which is neither configurable nor writable) like 'undefined'.

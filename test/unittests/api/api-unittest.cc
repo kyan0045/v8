@@ -8492,8 +8492,7 @@ static void ResetWeakHandle(bool global_gc) {
     i::DisableConservativeStackScanningScopeForTesting no_stack_scanning(
         i::Isolate::Current()->heap());
 
-    if (global_gc || i::v8_flags.single_generation ||
-        i::v8_flags.sticky_mark_bits) {
+    if (global_gc || i::v8_flags.single_generation) {
       i::InvokeAtomicMajorGC(i::Isolate::Current());
     } else {
       i::InvokeMinorGC(i::Isolate::Current());
@@ -13629,13 +13628,14 @@ class CustomInSandboxAllocator : public v8::Allocator {
   explicit CustomInSandboxAllocator(v8::IsolateGroup& group)
       : address_space_(group.GetSandboxAddressSpace()) {}
 
-  void* Allocate(size_t size) override { return AllocateUninitialized(size); }
+  void* Allocate(size_t size) override {
+    ++allocate_count_;
+    return AllocatePages();
+  }
 
   void* AllocateUninitialized(size_t size) override {
-    uintptr_t result = address_space_->AllocatePages(
-        0, kSIZE, kALIGN, v8::PagePermissions::kReadWrite);
-    allocated_address_ = reinterpret_cast<void*>(result);
-    return allocated_address_;
+    ++allocate_uninitialized_count_;
+    return AllocatePages();
   }
 
   void* AllocateUninitializedOrCrash(size_t size) override {
@@ -13650,12 +13650,25 @@ class CustomInSandboxAllocator : public v8::Allocator {
   }
 
   void* allocated_address() const { return allocated_address_; }
+  int allocate_count() const { return allocate_count_; }
+  int allocate_uninitialized_count() const {
+    return allocate_uninitialized_count_;
+  }
 
  private:
+  void* AllocatePages() {
+    uintptr_t result = address_space_->AllocatePages(
+        0, kSIZE, kALIGN, v8::PagePermissions::kReadWrite);
+    allocated_address_ = reinterpret_cast<void*>(result);
+    return allocated_address_;
+  }
+
   static constexpr int kSIZE = 1 << 20;
   static constexpr int kALIGN = 64 << 10;
   v8::VirtualAddressSpace* address_space_;
   void* allocated_address_ = nullptr;
+  int allocate_count_ = 0;
+  int allocate_uninitialized_count_ = 0;
 };
 
 TEST_F(ApiUninitializedTest, SetInSandboxAllocator) {
@@ -13669,11 +13682,27 @@ TEST_F(ApiUninitializedTest, SetInSandboxAllocator) {
   create_params.array_buffer_allocator = array_buffer_allocator.get();
 
   v8::Isolate* isolate = v8::Isolate::New(group, create_params);
+  const int baseline_allocate_count = allocator->allocate_count();
+  const int baseline_allocate_uninitialized_count =
+      allocator->allocate_uninitialized_count();
+
   std::unique_ptr<v8::BackingStore> backing_store =
       v8::ArrayBuffer::NewBackingStore(isolate, 200);
   CHECK_EQ(backing_store->Data(), allocator->allocated_address());
-
+  CHECK_EQ(allocator->allocate_count(), baseline_allocate_count + 1);
+  CHECK_EQ(allocator->allocate_uninitialized_count(),
+           baseline_allocate_uninitialized_count);
   backing_store.reset();
+
+  std::unique_ptr<v8::BackingStore> uninitialized_backing_store =
+      v8::ArrayBuffer::NewBackingStore(
+          isolate, 200, v8::BackingStoreInitializationMode::kUninitialized);
+  CHECK_EQ(uninitialized_backing_store->Data(), allocator->allocated_address());
+  CHECK_EQ(allocator->allocate_count(), baseline_allocate_count + 1);
+  CHECK_EQ(allocator->allocate_uninitialized_count(),
+           baseline_allocate_uninitialized_count + 1);
+  uninitialized_backing_store.reset();
+
   isolate->Dispose();
 }
 
@@ -16750,6 +16779,8 @@ void SetPromise(const char* name, v8::Local<v8::Promise> promise) {
       .FromJust();
 }
 
+#ifdef V8_ENABLE_PROMISE_HOOKS
+
 class PromiseHookData {
  public:
   int before_hook_count = 0;
@@ -16832,7 +16863,9 @@ TEST_F(ApiTest, PromiseHook) {
   v8::Local<v8::Context> context = v8_isolate()->GetCurrentContext();
 
   promise_hook_data = new PromiseHookData();
+  START_ALLOW_USE_DEPRECATED()
   isolate->SetPromiseHook(CustomPromiseHook);
+  END_ALLOW_USE_DEPRECATED()
 
   // Test that an initialized promise is passed to init. Other hooks
   // can not have un initialized promise.
@@ -17134,7 +17167,9 @@ TEST_F(ApiTest, PromiseHook) {
 
   delete promise_hook_data;
   promise_hook_data = nullptr;
+  START_ALLOW_USE_DEPRECATED()
   isolate->SetPromiseHook(nullptr);
+  END_ALLOW_USE_DEPRECATED()
 }
 
 struct ChainParentHookData {
@@ -17165,7 +17200,9 @@ TEST_F(ApiTest, PromiseHookChainParent) {
   v8::Local<v8::Context> context = env.local();
 
   chain_parent_hook_data = new ChainParentHookData();
+  START_ALLOW_USE_DEPRECATED()
   isolate->SetPromiseHook(ChainParentPromiseHook);
+  END_ALLOW_USE_DEPRECATED()
 
   // A root promise has no parent.
   v8::Local<v8::Promise::Resolver> resolver =
@@ -17202,12 +17239,44 @@ TEST_F(ApiTest, PromiseHookChainParent) {
   CHECK(chain_parent_hook_data->last_promise.Get(isolate) == then2_promise);
   CHECK(chain_parent_hook_data->last_parent.Get(isolate) == root);
 
+  START_ALLOW_USE_DEPRECATED()
   isolate->SetPromiseHook(nullptr);
+  END_ALLOW_USE_DEPRECATED()
   chain_parent_hook_data->last_promise.Reset();
   chain_parent_hook_data->last_parent.Reset();
   delete chain_parent_hook_data;
   chain_parent_hook_data = nullptr;
 }
+
+#else
+
+TEST_F(ApiTest, PromiseHookDisabled) {
+  v8::Isolate::CreateParams create_params = CreateTestParams();
+  v8::Isolate* isolate = v8::Isolate::New(create_params);
+  {
+    v8::Isolate::Scope isolate_scope(isolate);
+    isolate->SetFatalErrorHandler(StoringErrorCallback);
+    last_location = last_message = nullptr;
+
+    START_ALLOW_USE_DEPRECATED()
+    isolate->SetPromiseHook(nullptr);
+    CHECK_NULL(last_location);
+    CHECK_NULL(last_message);
+
+    v8::PromiseHook dummy_hook = [](v8::PromiseHookType, v8::Local<v8::Promise>,
+                                    v8::Local<v8::Value>) {};
+    isolate->SetPromiseHook(dummy_hook);
+    END_ALLOW_USE_DEPRECATED()
+    CHECK_NOT_NULL(last_location);
+    CHECK_NOT_NULL(last_message);
+    CHECK_EQ(0, strcmp(last_location, "v8::Isolate::SetPromiseHook"));
+    CHECK_NOT_NULL(
+        strstr(last_message, "V8 was compiled without Promise hooks"));
+  }
+  isolate->Dispose();
+}
+
+#endif  // V8_ENABLE_PROMISE_HOOKS
 
 TEST_F(ApiTest, EvalWithSourceURLInMessageScriptResourceNameOrSourceURL) {
   LocalContext context;
@@ -18314,6 +18383,50 @@ THREADED_TEST(ApiTest, FunctionGetBoundFunction) {
   CHECK_EQ(f->GetScriptLineNumber(), original_function->GetScriptLineNumber());
   CHECK_EQ(f->GetScriptColumnNumber(),
            original_function->GetScriptColumnNumber());
+}
+
+THREADED_TEST(ApiTest, FunctionGetScriptName) {
+  LocalContext env;
+  v8::Isolate* isolate = env.isolate();
+  v8::HandleScope scope(isolate);
+  v8::ScriptOrigin origin =
+      v8::ScriptOrigin(v8_str("https://example.com/a.js"));
+  v8::Local<v8::String> script = v8_str(
+      "function f() {}\n"
+      "var bound = f.bind(null);\n"
+      "var eval_fn = eval('(function e() {})\\n//# "
+      "sourceURL=https://leaked.example/eval.js');\n"
+      "//# sourceURL=https://leaked.example/secret.js");
+  v8::Script::Compile(env.local(), script, &origin)
+      .ToLocalChecked()
+      ->Run(env.local())
+      .ToLocalChecked();
+
+  v8::Local<v8::Function> f = v8::Local<v8::Function>::Cast(
+      env->Global()->Get(env.local(), v8_str("f")).ToLocalChecked());
+  CHECK_EQ(v8::String::Utf8Value(isolate, f->GetScriptOrigin().ResourceName())
+               .as_view(),
+           "https://leaked.example/secret.js");
+  CHECK_EQ(v8::String::Utf8Value(isolate, f->GetScriptName()).as_view(),
+           "https://example.com/a.js");
+
+  v8::Local<v8::Function> bound = v8::Local<v8::Function>::Cast(
+      env->Global()->Get(env.local(), v8_str("bound")).ToLocalChecked());
+  CHECK(bound->GetScriptName()->IsUndefined());
+
+  v8::Local<v8::Function> eval_fn = v8::Local<v8::Function>::Cast(
+      env->Global()->Get(env.local(), v8_str("eval_fn")).ToLocalChecked());
+  CHECK_EQ(
+      v8::String::Utf8Value(isolate, eval_fn->GetScriptOrigin().ResourceName())
+          .as_view(),
+      "https://leaked.example/eval.js");
+  CHECK(eval_fn->GetScriptName()->IsUndefined());
+
+  v8::Local<v8::Function> api_fn =
+      v8::Function::New(env.local(),
+                        [](const v8::FunctionCallbackInfo<v8::Value>&) {})
+          .ToLocalChecked();
+  CHECK(api_fn->GetScriptName()->IsUndefined());
 }
 
 THREADED_TEST(ApiTest, FunctionProtoToString) {
@@ -19510,18 +19623,18 @@ TEST_F(ApiTest, RegExp) {
     v8::Local<v8::RegExp> regexp =
         v8::RegExp::New(context.local(), v8_str("a.c"), {}).ToLocalChecked();
     v8::Local<v8::Value> result0 =
-        regexp->ExecV2(context.local(), v8_str("abc")).ToLocalChecked();
+        regexp->Exec(context.local(), v8_str("abc")).ToLocalChecked();
     CHECK(result0->IsArray());
     v8::Local<v8::Value> result1 =
-        regexp->ExecV2(context.local(), v8_str("abd")).ToLocalChecked();
+        regexp->Exec(context.local(), v8_str("abd")).ToLocalChecked();
     CHECK(result1->IsNull());
 
     START_ALLOW_USE_DEPRECATED();
-    v8::Local<v8::Object> deprecated_result0 =
-        regexp->Exec(context.local(), v8_str("abc")).ToLocalChecked();
+    v8::Local<v8::Value> deprecated_result0 =
+        regexp->ExecV2(context.local(), v8_str("abc")).ToLocalChecked();
     CHECK(deprecated_result0->IsArray());
-    v8::Local<v8::Object> deprecated_result1 =
-        regexp->Exec(context.local(), v8_str("abd")).ToLocalChecked();
+    v8::Local<v8::Value> deprecated_result1 =
+        regexp->ExecV2(context.local(), v8_str("abd")).ToLocalChecked();
     CHECK(deprecated_result1->IsNull());
     END_ALLOW_USE_DEPRECATED();
   }
@@ -21154,6 +21267,10 @@ TEST_F(ApiTest, CheckCOWArraysCreatedRuntimeCounter) {
   LocalContext env;
   v8::HandleScope scope(env.isolate());
   AssertCowElements(true, "[1, 2, 3]");
+  AssertCowElements(true, "[1, , ]");
+  AssertCowElements(false, "[, , ]");
+  // Hole-only literals longer than 8 elements keep COW elements.
+  AssertCowElements(true, "[,,,,,,,,,]");
   AssertCowElements(false, "[[1], 2, 3]");
   AssertCowElements(true, "[[1], 2, 3][0]");
   AssertCowElements(true, "({foo: [4, 5, 6], bar: [3, 0]}.foo)");
@@ -25693,6 +25810,7 @@ TEST_F(ApiTest, ModuleEvaluateTerminateExecution) {
   CHECK_EQ(module->GetStatus(), Module::kErrored);
   CHECK(try_catch.HasCaught());
   CHECK(try_catch.HasTerminated());
+  isolate->CancelTerminateExecution();
 }
 
 TEST_F(ApiTest, ModuleEvaluateImportTerminateExecution) {
@@ -25740,6 +25858,7 @@ TEST_F(ApiTest, ModuleEvaluateImportTerminateExecution) {
   CHECK_EQ(module->GetStatus(), Module::kErrored);
   CHECK(try_catch.HasCaught());
   CHECK(try_catch.HasTerminated());
+  isolate->CancelTerminateExecution();
 }
 
 // Tests that the code cache does not confuse the same source code compiled as a
@@ -26748,6 +26867,7 @@ TEST_F(ApiTest, FutexInterruption) {
       "Atomics.wait(i32a, 0, 0);");
   CHECK(try_catch.HasTerminated());
   timeout_thread.Join();
+  isolate->CancelTerminateExecution();
 }
 
 TEST_F(ApiTest, StackCheckTermination) {
@@ -26761,8 +26881,7 @@ TEST_F(ApiTest, StackCheckTermination) {
   v8::TryCatch try_catch(isolate);
   CHECK(timeout_thread.Start());
   auto should_continue = [i_isolate]() {
-    using StackLimitCheck = i::StackLimitCheck;
-    STACK_CHECK(i_isolate, false);
+    STACK_CHECK_VALUE(i_isolate, false);
     return true;
   };
   while (should_continue()) {
@@ -26770,6 +26889,7 @@ TEST_F(ApiTest, StackCheckTermination) {
   if (i_isolate->has_exception()) i_isolate->ReportPendingMessages();
   CHECK(try_catch.HasTerminated());
   timeout_thread.Join();
+  isolate->CancelTerminateExecution();
 }
 
 static int nb_uncaught_exception_callback_calls = 0;
@@ -27179,6 +27299,64 @@ TEST_F(ApiTest, ObjectTemplatePerContextIntrinsics) {
     auto values2 = Local<Function>::Cast(
         object2->Get(env2.local(), v8_str("values")).ToLocalChecked());
     auto fn2 = i::Cast<i::JSFunction>(v8::Utils::OpenHandle(*values2));
+    auto ctx2 = v8::Utils::OpenHandle(*env2.local());
+    CHECK_EQ(fn2->GetCreationContext().value(), *ctx2);
+  }
+}
+
+TEST_F(ApiTest, GlobalQueueMicrotaskIntrinsic) {
+  v8::Isolate* isolate = v8_isolate();
+  v8::HandleScope scope(isolate);
+
+  {
+    LocalContext default_env;
+    ExpectTrue("typeof queueMicrotask === 'undefined'");
+  }
+
+  Local<ObjectTemplate> global_template = v8::ObjectTemplate::New(isolate);
+  global_template->SetIntrinsicDataProperty(
+      v8_str("queueMicrotask"), v8::kGlobalQueueMicrotask, v8::None);
+
+  Local<FunctionTemplate> proto_holder_template =
+      v8::FunctionTemplate::New(isolate);
+  proto_holder_template->PrototypeTemplate()->SetIntrinsicDataProperty(
+      v8_str("queueMicrotask"), v8::kGlobalQueueMicrotask, v8::None);
+  global_template->Set(v8_str("ProtoHolder"), proto_holder_template);
+
+  LocalContext env1(nullptr, global_template);
+  ExpectTrue("typeof queueMicrotask === 'function'");
+  ExpectTrue("queueMicrotask.name === 'queueMicrotask'");
+  ExpectTrue("queueMicrotask.length === 1");
+  ExpectTrue(
+      "Object.getOwnPropertyDescriptor(globalThis, 'queueMicrotask')"
+      ".enumerable === true");
+  ExpectTrue(
+      "Object.getOwnPropertyDescriptor(globalThis, 'queueMicrotask')"
+      ".writable === true");
+  ExpectTrue(
+      "Object.getOwnPropertyDescriptor(globalThis, 'queueMicrotask')"
+      ".configurable === true");
+  ExpectTrue("queueMicrotask === ProtoHolder.prototype.queueMicrotask");
+  ExpectTrue(
+      "(() => { try { new queueMicrotask(() => {}); return false; } "
+      "catch (e) { return e instanceof TypeError; } })()");
+
+  isolate->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+  CompileRun("globalThis.ran = false; queueMicrotask(() => { ran = true; });");
+  ExpectFalse("ran");
+  isolate->PerformMicrotaskCheckpoint();
+  ExpectTrue("ran");
+
+  Local<Value> qm1 = env1->Global()
+                         ->Get(env1.local(), v8_str("queueMicrotask"))
+                         .ToLocalChecked();
+  {
+    LocalContext env2(nullptr, global_template);
+    Local<Value> qm2 = env2->Global()
+                           ->Get(env2.local(), v8_str("queueMicrotask"))
+                           .ToLocalChecked();
+    CHECK_NE(*qm1, *qm2);
+    auto fn2 = i::Cast<i::JSFunction>(v8::Utils::OpenHandle(*qm2));
     auto ctx2 = v8::Utils::OpenHandle(*env2.local());
     CHECK_EQ(fn2->GetCreationContext().value(), *ctx2);
   }
@@ -31134,6 +31312,26 @@ TEST_F(ApiTest, CodeLikeEval) {
       });
   CHECK(CompileRun("eval(new Other())").IsEmpty());
   ExpectInt32("eval(new CodeLike())", 12);
+}
+
+TEST_F(ApiTest, CodeLikeEvalToStringThrows) {
+  LocalContext env;
+  v8::Isolate* isolate = env.isolate();
+  v8::HandleScope scope(isolate);
+
+  auto throwing_to_string = v8::FunctionTemplate::New(
+      isolate, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+        CHECK(i::ValidateCallbackInfo(info));
+        info.GetIsolate()->ThrowException(v8_str("toString threw"));
+      });
+  SetupCodeLike(&env, "CodeLike", throwing_to_string, true);
+
+  // The exception from ToString propagates out of both direct and indirect
+  // eval.
+  ExpectString("try { eval(new CodeLike()) } catch (e) { e }",
+               "toString threw");
+  ExpectString("try { (0, eval)(new CodeLike()) } catch (e) { e }",
+               "toString threw");
 }
 
 TEST_F(ApiTest, CodeLikeFunction) {

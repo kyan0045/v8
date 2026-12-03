@@ -1376,14 +1376,14 @@ IGNITION_HANDLER(ToName, InterpreterAssembler) {
   Dispatch();
 }
 
-// ToNumber <slot>
+// ToNumber <feedback_index>
 //
 // Convert the object referenced by the accumulator to a number.
 IGNITION_HANDLER(ToNumber, InterpreterAssembler) {
   ToNumberOrNumeric(Object::Conversion::kToNumber);
 }
 
-// ToNumeric <slot>
+// ToNumeric <feedback_index>
 //
 // Convert the object referenced by the accumulator to a numeric.
 IGNITION_HANDLER(ToNumeric, InterpreterAssembler) {
@@ -3230,8 +3230,15 @@ IGNITION_HANDLER(FindNonDefaultConstructorOrConstruct, InterpreterAssembler) {
 
   BIND(&found_default_base_ctor);
   {
-    // Create an object directly, without calling the default base ctor.
     TNode<Object> new_target = LoadRegisterAtOperandIndex(1);
+    // Creating the instance reads new_target.prototype, which can run user
+    // code unless new_target is a JSFunction with a prototype slot (e.g. if
+    // it's a Proxy or a bound function). In that case, don't create the
+    // instance here; the regular Construct path will do it.
+    GotoIfNot(IsJSFunctionWithPrototype(CAST(new_target)),
+              &found_something_else);
+
+    // Create an object directly, without calling the default base ctor.
     TNode<Object> instance = CallBuiltin(Builtin::kFastNewObject, context,
                                          constructor.value(), new_target);
 
@@ -3531,9 +3538,8 @@ IGNITION_HANDLER(Illegal, InterpreterAssembler) { AbortWithSandboxViolation(); }
 // <suspend_id>
 //
 // Stores the parameters and the register file in the generator. Also stores
-// the current context, |suspend_id|, and the current bytecode offset
-// (for debugging purposes) into the generator. Then, returns the value
-// in the accumulator.
+// the current context and |suspend_id| into the generator. Then, returns the
+// value in the accumulator.
 IGNITION_HANDLER(SuspendGenerator, InterpreterAssembler) {
   TNode<JSGeneratorObject> generator = CAST(LoadRegisterAtOperandIndex(0));
   TNode<FixedArray> array = CAST(LoadObjectField(
@@ -3546,12 +3552,6 @@ IGNITION_HANDLER(SuspendGenerator, InterpreterAssembler) {
   StoreObjectField(generator, offsetof(JSGeneratorObject, context_), context);
   StoreObjectField(generator, offsetof(JSGeneratorObject, continuation_),
                    suspend_id);
-
-  // Store the bytecode offset in the [input_or_debug_pos] field, to be used by
-  // the inspector.
-  TNode<Smi> offset = SmiTag(BytecodeOffset());
-  StoreObjectField(generator, offsetof(JSGeneratorObject, input_or_debug_pos_),
-                   offset);
 
   Return(GetAccumulator());
 }
@@ -3605,8 +3605,8 @@ IGNITION_HANDLER(SwitchOnGeneratorState, InterpreterAssembler) {
 
 // ResumeGenerator <generator> <first output register> <register count>
 //
-// Imports the register file stored in the generator and marks the generator
-// state as executing.
+// Imports the register file stored in the generator, loads the resume input
+// into the accumulator, and clears the generator's input slot to undefined.
 IGNITION_HANDLER(ResumeGenerator, InterpreterAssembler) {
   TNode<JSGeneratorObject> generator = CAST(LoadRegisterAtOperandIndex(0));
   RegListNodePair registers = GetRegisterListAtOperandIndex(1);
@@ -3616,9 +3616,13 @@ IGNITION_HANDLER(ResumeGenerator, InterpreterAssembler) {
           generator, offsetof(JSGeneratorObject, parameters_and_registers_))),
       registers);
 
-  // Return the generator's input_or_debug_pos in the accumulator.
-  SetAccumulator(LoadObjectField(
-      generator, offsetof(JSGeneratorObject, input_or_debug_pos_)));
+  // Return the generator's input in the accumulator and clear it so it is not
+  // kept alive artificially.
+  TNode<Object> input =
+      LoadObjectField(generator, offsetof(JSGeneratorObject, input_));
+  StoreObjectFieldRoot(generator, offsetof(JSGeneratorObject, input_),
+                       RootIndex::kUndefinedValue);
+  SetAccumulator(input);
 
   Dispatch();
 }

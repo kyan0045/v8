@@ -20,6 +20,7 @@
 #include "src/codegen/compiler.h"
 #include "src/codegen/pending-optimization-table.h"
 #include "src/common/globals.h"
+#include "src/common/message-template.h"
 #include "src/compiler-dispatcher/lazy-compile-dispatcher.h"
 #include "src/compiler-dispatcher/optimizing-compile-dispatcher.h"
 #include "src/debug/debug-evaluate.h"
@@ -123,6 +124,19 @@ V8_WARN_UNUSED_RESULT bool CheckMarkedForManualOptimization(
   CHECK_UNLESS_FUZZING(IsBoolean(args[index]));    \
   bool name = IsTrue(args[index]);
 
+V8_WARN_UNUSED_RESULT MaybeDirectHandle<JSArrayBuffer>
+NewJSArrayBufferAndBackingStoreOrThrow(Isolate* isolate, size_t byte_length) {
+  DirectHandle<JSArrayBuffer> result;
+  if (!isolate->factory()
+           ->NewJSArrayBufferAndBackingStore(byte_length,
+                                             InitializedFlag{false})
+           .ToHandle(&result)) {
+    THROW_NEW_ERROR(
+        isolate, NewRangeError(MessageTemplate::kArrayBufferAllocationFailed));
+  }
+  return result;
+}
+
 }  // namespace
 
 RUNTIME_FUNCTION(Runtime_ClearMegamorphicStubCache) {
@@ -130,7 +144,7 @@ RUNTIME_FUNCTION(Runtime_ClearMegamorphicStubCache) {
   isolate->load_stub_cache()->Clear();
   isolate->store_stub_cache()->Clear();
   isolate->define_own_stub_cache()->Clear();
-  isolate->has_stub_cache()->Clear();
+  isolate->prototype_has_cache()->Clear();
   return ReadOnlyRoots(isolate).undefined_value();
 }
 
@@ -283,12 +297,23 @@ RUNTIME_FUNCTION(Runtime_DeoptimizeNow) {
 }
 
 RUNTIME_FUNCTION(Runtime_LeakHole) {
-  HandleScope scope(isolate);
+  SealHandleScope shs(isolate);
+  CHECK_UNLESS_FUZZING(args.length() <= 1);
 
-  // TODO(chromium:1445008): once we have multiple different hole values, we
-  // could make this function take a number as argument and return the nth hole
-  // value, or a random hole if the argument is undefined.
-  return ReadOnlyRoots(isolate).the_hole_value();
+  static constexpr RootIndex kHoleRoots[] = {
+#define HOLE_ROOT(Name, name, Root) RootIndex::k##Root,
+      HOLE_LIST(HOLE_ROOT)
+#undef HOLE_ROOT
+  };
+  static_assert(kHoleRoots[0] == RootIndex::kTheHoleValue);
+
+  uint32_t index = 0;
+  if (args.length() == 1 && !IsUndefined(args[0])) {
+    CHECK_UNLESS_FUZZING(Object::ToUint32(args[0], &index));
+    CHECK_UNLESS_FUZZING(index < arraysize(kHoleRoots));
+  }
+
+  return ReadOnlyRoots(isolate).object_at(kHoleRoots[index]);
 }
 
 RUNTIME_FUNCTION(Runtime_RunningInSimulator) {
@@ -935,7 +960,8 @@ RUNTIME_FUNCTION(Runtime_GetOptimizationStatus) {
     status |= static_cast<int>(OptimizationStatus::kNeverOptimize);
   }
   if (v8_flags.deopt_every_n_times || v8_flags.stress_flush_code ||
-      v8_flags.gc_interval > 0 || v8_flags.random_gc_interval > 0) {
+      v8_flags.gc_interval > 0 || v8_flags.random_gc_interval > 0 ||
+      v8_flags.stress_concurrent_allocation) {
     status |= static_cast<int>(OptimizationStatus::kMaybeDeopted);
   }
   if (v8_flags.optimize_on_next_call_optimizes_to_maglev) {
@@ -2279,12 +2305,13 @@ RUNTIME_FUNCTION(Runtime_StringToCString) {
   size_t output_length;
   auto bytes = string->ToCString(&output_length);
 
-  DirectHandle<JSArrayBuffer> result =
-      isolate->factory()
-          ->NewJSArrayBufferAndBackingStore(output_length,
-                                            InitializedFlag{false})
-          .ToHandleChecked();
-  memcpy(result->backing_store(), bytes.get(), output_length);
+  DirectHandle<JSArrayBuffer> result;
+  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
+      isolate, result,
+      NewJSArrayBufferAndBackingStoreOrThrow(isolate, output_length));
+  if (output_length > 0) {
+    memcpy(result->backing_store(), bytes.get(), output_length);
+  }
   return *result;
 }
 
@@ -2297,12 +2324,13 @@ RUNTIME_FUNCTION(Runtime_StringUtf8Value) {
   v8::Isolate* v8_isolate = reinterpret_cast<v8::Isolate*>(isolate);
   v8::String::Utf8Value value(v8_isolate, v8::Utils::ToLocal(string));
 
-  DirectHandle<JSArrayBuffer> result =
-      isolate->factory()
-          ->NewJSArrayBufferAndBackingStore(value.length(),
-                                            InitializedFlag{false})
-          .ToHandleChecked();
-  memcpy(result->backing_store(), *value, value.length());
+  DirectHandle<JSArrayBuffer> result;
+  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
+      isolate, result,
+      NewJSArrayBufferAndBackingStoreOrThrow(isolate, value.length()));
+  if (value.length() > 0) {
+    memcpy(result->backing_store(), *value, value.length());
+  }
   return *result;
 }
 
@@ -2702,18 +2730,22 @@ RUNTIME_FUNCTION(Runtime_GetBytecode) {
   }
 
   int length = bytecode_array->length();
-  Handle<JSArrayBuffer> bytecode_buffer =
-      isolate->factory()
-          ->NewJSArrayBufferAndBackingStore(length, InitializedFlag{false})
-          .ToHandleChecked();
-  memcpy(
-      bytecode_buffer->backing_store(),
-      reinterpret_cast<const void*>(bytecode_array->GetFirstBytecodeAddress()),
-      length);
+  DCHECK_GE(length, 0);
+  const size_t bytecode_length = static_cast<size_t>(length);
+  DirectHandle<JSArrayBuffer> bytecode_buffer;
+  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
+      isolate, bytecode_buffer,
+      NewJSArrayBufferAndBackingStoreOrThrow(isolate, bytecode_length));
+  if (bytecode_length > 0) {
+    memcpy(bytecode_buffer->backing_store(),
+           reinterpret_cast<const void*>(
+               bytecode_array->GetFirstBytecodeAddress()),
+           bytecode_length);
+  }
 
   DirectHandle<TrustedFixedArray> constant_pool(bytecode_array->constant_pool(),
                                                 isolate);
-  uint32_t cp_length = constant_pool->ulength().value();
+  const uint32_t cp_length = constant_pool->length().value();
   Handle<JSArray> constant_pool_array =
       isolate->factory()->NewJSArray(cp_length);
   for (uint32_t i = 0; i < cp_length; ++i) {
@@ -2725,13 +2757,15 @@ RUNTIME_FUNCTION(Runtime_GetBytecode) {
 
   DirectHandle<TrustedByteArray> handler_table(bytecode_array->handler_table(),
                                                isolate);
-  size_t ht_length = static_cast<size_t>(handler_table->ulength().value());
-  Handle<JSArrayBuffer> handler_table_buffer =
-      isolate->factory()
-          ->NewJSArrayBufferAndBackingStore(ht_length, InitializedFlag{false})
-          .ToHandleChecked();
-  memcpy(handler_table_buffer->backing_store(), handler_table->begin(),
-         ht_length);
+  const size_t ht_length = static_cast<size_t>(handler_table->length().value());
+  DirectHandle<JSArrayBuffer> handler_table_buffer;
+  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
+      isolate, handler_table_buffer,
+      NewJSArrayBufferAndBackingStoreOrThrow(isolate, ht_length));
+  if (ht_length > 0) {
+    memcpy(handler_table_buffer->backing_store(), handler_table->begin(),
+           ht_length);
+  }
 
   Handle<JSObject> result =
       isolate->factory()->NewJSObject(isolate->object_function());
@@ -2924,13 +2958,14 @@ RUNTIME_FUNCTION(Runtime_GetCodeCache) {
       CppGCManaged<CodeCacheForTesting>::Create(isolate, estimated_size,
                                                 std::move(entry));
 
-  Handle<JSArrayBuffer> untrusted =
-      isolate->factory()
-          ->NewJSArrayBufferAndBackingStore(untrusted_payload.size(),
-                                            InitializedFlag{false})
-          .ToHandleChecked();
-  memcpy(untrusted->backing_store(), untrusted_payload.begin(),
-         untrusted_payload.size());
+  DirectHandle<JSArrayBuffer> untrusted;
+  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(isolate, untrusted,
+                                     NewJSArrayBufferAndBackingStoreOrThrow(
+                                         isolate, untrusted_payload.size()));
+  if (!untrusted_payload.empty()) {
+    memcpy(untrusted->backing_store(), untrusted_payload.begin(),
+           untrusted_payload.size());
+  }
 
   Handle<JSObject> result =
       isolate->factory()->NewJSObject(isolate->object_function());

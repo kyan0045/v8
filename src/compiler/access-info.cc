@@ -28,7 +28,7 @@
 #include "src/objects/objects-inl.h"
 #include "src/objects/property-details.h"
 #include "src/objects/struct-inl.h"
-#include "src/objects/swiss-name-dictionary.h"
+#include "src/objects/swiss-name-dictionary-inl.h"
 #include "src/objects/templates.h"
 
 #if V8_ENABLE_WEBASSEMBLY
@@ -55,7 +55,7 @@ bool CanInlinePropertyAccess(MapRef map, AccessMode access_mode) {
   if (map.instance_type() < LAST_PRIMITIVE_HEAP_OBJECT_TYPE) return true;
   if (map.IsJSObjectMap()) {
     if (map.is_dictionary_map()) {
-      if (!V8_DICT_PROPERTY_CONST_TRACKING_BOOL) return false;
+      if (!V8_DICT_PROTOTYPES_BOOL) return false;
       return access_mode == AccessMode::kLoad && map.is_prototype_map();
     }
     return !map.has_named_interceptor() &&
@@ -453,12 +453,25 @@ bool AccessInfoFactory::ObjectMayHaveOwnProperties(JSObjectRef obj,
   // When the map is not extensible (as we just checked), an empty property
   // backing store will always remain empty.
   if (map.is_dictionary_map()) {
-    if (V8_ENABLE_SWISS_NAME_DICTIONARY_BOOL) {
-      Tagged<SwissNameDictionary> dict =
-          obj.object()->property_dictionary_swiss();
-      return dict->NumberOfElements() > 0;
+    // Concurrently with background compilation, the main thread may replace
+    // the dictionary backing store (e.g., on property deletion) or migrate the
+    // object to fast properties (e.g., via OptimizeAsPrototype).
+    OptionalObjectRef backing_store = obj.raw_properties_or_hash(broker());
+    if (!backing_store.has_value()) return true;
+    DisallowGarbageCollection no_gc;
+    if constexpr (V8_ENABLE_SWISS_NAME_DICTIONARY_BOOL) {
+      Tagged<SwissNameDictionary> dict;
+      if (!TryCast<SwissNameDictionary>(*backing_store->object(), &dict)) {
+        return true;
+      }
+      Tagged<ByteArray> meta_table = dict->meta_table(kRelaxedLoad);
+      if (broker()->ObjectMayBeUninitialized(meta_table)) return true;
+      return dict->NumberOfElements(meta_table) > 0;
     } else {
-      Tagged<NameDictionary> dict = obj.object()->property_dictionary();
+      Tagged<NameDictionary> dict;
+      if (!TryCast<NameDictionary>(*backing_store->object(), &dict)) {
+        return true;
+      }
       return dict->NumberOfElements() > 0;
     }
   } else {
@@ -804,15 +817,26 @@ PropertyAccessInfo AccessorAccessInfoHelper(
     }
     OptionalModuleRef module = holder_map.GetNamespaceModule(broker);
     if (!module.has_value()) return PropertyAccessInfo::Invalid(zone);
-    // Only fold accesses to namespaces of evaluated modules. A deferred
-    // namespace evaluates its module on the first non-symbol property access,
-    // so before then the load must take the slow path. Ordinary namespaces are
-    // restricted the same way for simplicity; they are only reachable before
-    // evaluation completes from within the module graph itself. The evaluated
-    // state is monotonic (a module never leaves kEvaluated), so this remains
-    // valid for the lifetime of the optimized code without an extra
-    // compilation dependency.
-    if (module->status() != Module::kEvaluated) {
+    if (holder_instance_type == JS_DEFERRED_MODULE_NAMESPACE_TYPE) {
+      // Every non-symbol property access on a deferred namespace runs
+      // EvaluateModuleSync, which evaluates the module and throws unless its
+      // whole strongly connected component evaluated successfully. Only then
+      // can the access be folded; before, the load must take the slow path.
+      // The module's own status is not enough: with top-level await in a
+      // cycle, a module is kEvaluated while its cycle root is still
+      // evaluating, and it stays kEvaluated if the root fails. The state is
+      // final, so this remains valid for the lifetime of the optimized code
+      // without an extra compilation dependency.
+      if (!module->IsSCCEvaluatedSuccessfully()) {
+        return PropertyAccessInfo::Invalid(zone);
+      }
+    } else if (module->status() != Module::kEvaluated) {
+      // An ordinary namespace never evaluates its module, so the state of the
+      // module's strongly connected component does not matter for it. Only
+      // accesses to namespaces of evaluated modules are folded for simplicity;
+      // before that they are only reachable from within the module graph
+      // itself. The evaluated state is monotonic (a module never leaves
+      // kEvaluated), so no compilation dependency is needed either.
       return PropertyAccessInfo::Invalid(zone);
     }
     OptionalCellRef cell = module->LookupExportCell(broker, name);
@@ -931,7 +955,7 @@ PropertyAccessInfo AccessInfoFactory::ComputeDictionaryProtoAccessInfo(
     MapRef receiver_map, NameRef name, JSObjectRef holder,
     InternalIndex dictionary_index, AccessMode access_mode,
     PropertyDetails details) const {
-  CHECK(V8_DICT_PROPERTY_CONST_TRACKING_BOOL);
+  CHECK(V8_DICT_PROTOTYPES_BOOL);
   DCHECK(holder.map(broker()).is_prototype_map());
   DCHECK_EQ(access_mode, AccessMode::kLoad);
 
@@ -958,7 +982,7 @@ bool AccessInfoFactory::TryLoadPropertyDetails(
     MapRef map, OptionalJSObjectRef maybe_holder, NameRef name,
     InternalIndex* index_out, PropertyDetails* details_out) const {
   if (map.is_dictionary_map()) {
-    DCHECK(V8_DICT_PROPERTY_CONST_TRACKING_BOOL);
+    DCHECK(V8_DICT_PROTOTYPES_BOOL);
     DCHECK(map.is_prototype_map());
 
     DisallowGarbageCollection no_gc;
@@ -1045,8 +1069,8 @@ PropertyAccessInfo AccessInfoFactory::ComputePropertyAccessInfo(
     OptionalObjectRef handler) const {
   CHECK(name.IsUniqueName());
 
-  // Dictionary property const tracking is unsupported with concurrent inlining.
-  CHECK(!V8_DICT_PROPERTY_CONST_TRACKING_BOOL);
+  // Dictionary mode prototypes are unsupported with concurrent inlining.
+  CHECK(!V8_DICT_PROTOTYPES_BOOL);
 
   JSHeapBroker::MapUpdaterGuardIfNeeded mumd_scope(broker());
 
@@ -1073,7 +1097,7 @@ PropertyAccessInfo AccessInfoFactory::ComputePropertyAccessInfo(
     if (!access_info.IsInvalid()) return access_info;
   }
 
-  // Only relevant if V8_DICT_PROPERTY_CONST_TRACKING enabled.
+  // Only relevant if V8_DICT_PROTOTYPES enabled.
   bool dictionary_prototype_on_chain = false;
   bool fast_mode_prototype_on_chain = false;
 
@@ -1131,7 +1155,7 @@ PropertyAccessInfo AccessInfoFactory::ComputePropertyAccessInfo(
       }
 
       if (map.is_dictionary_map()) {
-        DCHECK(V8_DICT_PROPERTY_CONST_TRACKING_BOOL);
+        DCHECK(V8_DICT_PROTOTYPES_BOOL);
 
         if (fast_mode_prototype_on_chain) {
           // TODO(v8:11248) While the work on dictionary mode prototypes is in
@@ -1148,20 +1172,20 @@ PropertyAccessInfo AccessInfoFactory::ComputePropertyAccessInfo(
       }
 
       if (dictionary_prototype_on_chain) {
-        // If V8_DICT_PROPERTY_CONST_TRACKING_BOOL was disabled, then a
-        // dictionary prototype would have caused a bailout earlier.
-        DCHECK(V8_DICT_PROPERTY_CONST_TRACKING_BOOL);
+        // If V8_DICT_PROTOTYPES_BOOL was disabled, then a dictionary prototype
+        // would have caused a bailout earlier.
+        DCHECK(V8_DICT_PROTOTYPES_BOOL);
 
         // TODO(v8:11248) We have a fast mode holder, but there was a dictionary
         // mode prototype earlier on the chain. Note that seeing a fast mode
-        // prototype even though V8_DICT_PROPERTY_CONST_TRACKING is enabled
-        // should only be possible while the implementation of dictionary mode
-        // prototypes is work in progress. Eventually, enabling
-        // V8_DICT_PROPERTY_CONST_TRACKING will guarantee that all prototypes
-        // are always in dictionary mode, making this case unreachable. However,
-        // due to the complications of checking dictionary mode prototypes for
-        // modification, we don't attempt to support dictionary mode prototypes
-        // occuring before a fast mode holder on the chain.
+        // prototype even though V8_DICT_PROTOTYPES is enabled should only be
+        // possible while the implementation of dictionary mode prototypes is
+        // work in progress. Eventually, enabling V8_DICT_PROTOTYPES will
+        // guarantee that all prototypes are always in dictionary mode, making
+        // this case unreachable. However, due to the complications of checking
+        // dictionary mode prototypes for modification, we don't attempt to
+        // support dictionary mode prototypes occurring before a fast mode
+        // holder on the chain.
         return Invalid();
       }
 
@@ -1205,9 +1229,10 @@ PropertyAccessInfo AccessInfoFactory::ComputePropertyAccessInfo(
       if (IsAnyStore(access_mode)) return Invalid();
 
       // "Loads" and "has" checks of absent names on a deferred namespace
-      // trigger evaluation of its module (or throw if evaluation failed). They
-      // can only be folded once the module is evaluated; that state is
-      // monotonic, so no compilation dependency is needed.
+      // trigger evaluation of its module (or throw if evaluation failed or is
+      // not possible yet). They can only be folded once the module's whole
+      // strongly connected component evaluated successfully; that state is
+      // final, so no compilation dependency is needed.
       //
       // Namespace objects are optimized as prototypes on creation, so their
       // map is never shared and its PrototypeInfo points back to the
@@ -1215,7 +1240,7 @@ PropertyAccessInfo AccessInfoFactory::ComputePropertyAccessInfo(
       // receiver (and there is no {holder} yet).
       if (instance_type == JS_DEFERRED_MODULE_NAMESPACE_TYPE) {
         OptionalModuleRef module = map.GetNamespaceModule(broker());
-        if (!module.has_value() || module->status() != Module::kEvaluated) {
+        if (!module.has_value() || !module->IsSCCEvaluatedSuccessfully()) {
           return Invalid();
         }
       }
@@ -1248,7 +1273,7 @@ PropertyAccessInfo AccessInfoFactory::ComputePropertyAccessInfo(
       return Invalid();
     }
 
-    if (V8_DICT_PROPERTY_CONST_TRACKING_BOOL && holder.has_value()) {
+    if (V8_DICT_PROTOTYPES_BOOL && holder.has_value()) {
       // At this point, we are past the first loop iteration.
       DCHECK(holder->map(broker()).is_prototype_map());
       DCHECK(!holder->map(broker()).equals(receiver_map));

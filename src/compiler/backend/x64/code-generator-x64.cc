@@ -459,10 +459,6 @@ class OutOfLineRecordWrite final : public OutOfLineCode {
     DCHECK(!AreAliased(value, scratch0, scratch1));
   }
 
-#if V8_ENABLE_STICKY_MARK_BITS_BOOL
-  Label* stub_call() { return &stub_call_; }
-#endif  // V8_ENABLE_STICKY_MARK_BITS_BOOL
-
   void Generate() final {
     // When storing an indirect pointer, the value will always be a
     // full/decompressed pointer.
@@ -474,31 +470,9 @@ class OutOfLineRecordWrite final : public OutOfLineCode {
     // No need to check value page flags with the indirect pointer write barrier
     // because the value is always an ExposedTrustedObject.
     if (mode_ != RecordWriteMode::kValueIsTrustedPointer) {
-#if V8_ENABLE_STICKY_MARK_BITS_BOOL
-      // TODO(333906585): Optimize this path.
-      Label stub_call_with_decompressed_value;
-#if CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
-      __ JumpIfUnsignedLessThan(value_, kContiguousReadOnlyReservationSize,
-                                exit());
-#else   // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
-      __ CheckPageFlag(value_, scratch0_, MemoryChunk::kIsInReadOnlyHeapMask,
-                       not_zero, exit());
-#endif  // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
-      __ CheckMarkBit(value_, scratch0_, scratch1_, carry, exit());
-      __ jmp(&stub_call_with_decompressed_value);
-
-      __ bind(&stub_call_);
-      if (COMPRESS_POINTERS_BOOL &&
-          mode_ != RecordWriteMode::kValueIsTrustedPointer) {
-        __ DecompressTagged(value_, value_);
-      }
-
-      __ bind(&stub_call_with_decompressed_value);
-#else   // !V8_ENABLE_STICKY_MARK_BITS_BOOL
       __ CheckPageFlag(value_, scratch0_,
                        MemoryChunk::kPointersToHereAreInterestingMask, zero,
                        exit());
-#endif  // !V8_ENABLE_STICKY_MARK_BITS_BOOL
     }
 
     __ leaq(scratch1_, operand_);
@@ -545,9 +519,6 @@ class OutOfLineRecordWrite final : public OutOfLineCode {
   Zone* zone_;
   TrustedPointerTag trusted_pointer_tag_;
   const bool needs_stack_padding_;
-#if V8_ENABLE_STICKY_MARK_BITS_BOOL
-  Label stub_call_;
-#endif  // V8_ENABLE_STICKY_MARK_BITS_BOOL
 };
 
 class OutOfLineVerifySkippedWriteBarrier final : public OutOfLineCode {
@@ -1781,6 +1752,22 @@ std::optional<SharedBaseTsanArgument> MakeSharedBaseTsanArgument(
                                  instr->addressing_mode() == kMode_MCRI;
   return {{i.InputRegister(0), must_decompress_pointer}};
 }
+
+bool IsFlagSettingCompare(ArchOpcode opcode) {
+  switch (opcode) {
+    case kX64Cmp8:
+    case kX64Cmp16:
+    case kX64Cmp32:
+    case kX64Cmp:
+    case kX64Test8:
+    case kX64Test16:
+    case kX64Test32:
+    case kX64Test:
+      return true;
+    default:
+      return false;
+  }
+}
 }  // namespace
 
 // Assembles an instruction after register allocation, producing machine code.
@@ -1789,6 +1776,11 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
   X64OperandConverter i(this, instr);
   InstructionCode opcode = instr->opcode();
   ArchOpcode arch_opcode = ArchOpcodeField::decode(opcode);
+  if (IsFlagSettingCompare(arch_opcode) && FlagsAlreadySet(instr)) {
+    // A kFlags_set compare would need its output register cleared below.
+    DCHECK_NE(instr->flags_mode(), kFlags_set);
+    return kSuccess;
+  }
   if (!UseApxSetzucc()) {
     if (ShouldClearOutputRegisterBeforeInstruction(this, instr)) {
       // Transform setcc + movzxbl into xorl + setcc to avoid register stall and
@@ -1853,7 +1845,20 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
         Constant constant = i.ToConstant(instr->InputAt(0));
         Address wasm_code = static_cast<Address>(constant.ToInt64());
         if (DetermineStubCallMode() == StubCallMode::kCallWasmRuntimeStub) {
-          __ near_call(wasm_code, constant.rmode());
+          if (RelocInfo::IsWasmStubCall(constant.rmode()) &&
+              Builtins::BypassesReturnAddressPrediction(
+                  static_cast<Builtin>(wasm_code))) {
+            // Push the return address manually and jump, so that the
+            // builtin's (indirect) return after switching stacks does not
+            // desynchronize the return address predictor.
+            Label return_location;
+            __ leaq(kScratchRegister, Operand(&return_location, 0));
+            __ pushq(kScratchRegister);
+            __ near_jmp(wasm_code, constant.rmode());
+            __ bind(&return_location);
+          } else {
+            __ near_call(wasm_code, constant.rmode());
+          }
         } else {
           __ Call(wasm_code, constant.rmode());
         }
@@ -2051,7 +2056,7 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
             &return_location, CodeSandboxingMode::kSandboxed);
       }
 
-      RecordSafepoint(instr->reference_map(), pc_offset);
+      RecordSafepoint(instr, pc_offset);
 
       if (instr->HasCallDescriptorFlag(CallDescriptor::kHasExceptionHandler)) {
         handlers_.push_back({nullptr, pc_offset});
@@ -2185,10 +2190,17 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
 
       Register lhs_register = rsp;
       uint32_t offset;
+      Label underflow;
+      const bool has_offset = ShouldApplyOffsetToStackCheck(instr, &offset);
 
-      if (ShouldApplyOffsetToStackCheck(instr, &offset)) {
+      if (has_offset) {
+        DCHECK(is_int32(offset));
         lhs_register = kScratchRegister;
-        __ leaq(lhs_register, Operand(rsp, static_cast<int32_t>(offset) * -1));
+        __ movq(lhs_register, rsp);
+        __ subq(lhs_register, Immediate(static_cast<int32_t>(offset)));
+        // If rsp < offset (CF == 1, ZF == 0), skip cmpq so CF remains 1; both
+        // `above` (false) and `below_equal` (true) evaluate accurately.
+        __ j(carry, &underflow, Label::kNear);
       }
 
       constexpr size_t kValueIndex = 0;
@@ -2196,6 +2208,9 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
         __ cmpq(lhs_register, i.MemoryOperand(kValueIndex));
       } else {
         __ cmpq(lhs_register, i.InputRegister(kValueIndex));
+      }
+      if (has_offset) {
+        __ bind(&underflow);
       }
       break;
     }
@@ -2256,16 +2271,19 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
       if (mode > RecordWriteMode::kValueIsPointer) {
         __ JumpIfSmi(value, ool->exit());
       }
-#if V8_ENABLE_STICKY_MARK_BITS_BOOL
-      __ CheckPageFlag(object, scratch0, MemoryChunk::kIncrementalMarking,
-                       not_zero, ool->stub_call());
-      __ CheckMarkBit(object, scratch0, scratch1, carry, ool->entry());
-#else   // !V8_ENABLE_STICKY_MARK_BITS_BOOL
       static_assert(WriteBarrier::kUninterestingPagesCanBeSkipped);
-      __ CheckPageFlag(object, scratch0,
-                       MemoryChunk::kPointersFromHereAreInterestingMask,
-                       not_zero, ool->entry());
-#endif  // !V8_ENABLE_STICKY_MARK_BITS_BOOL
+      if (mode == RecordWriteMode::kValueIsMap) {
+        // Maps are never allocated in the young generation, so storing a map
+        // never requires the generational barrier. The barrier is thus only
+        // needed while marking. Checking the marking flag instead of the page
+        // flags of the host object avoids jumping to the out-of-line code for
+        // each map store into an old object.
+        __ JumpIfMarking(ool->entry());
+      } else {
+        __ CheckPageFlag(object, scratch0,
+                         MemoryChunk::kPointersFromHereAreInterestingMask,
+                         not_zero, ool->entry());
+      }
       __ bind(ool->exit());
       break;
     }
@@ -3607,12 +3625,18 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
     }
     case kX64MovqDecompressTagged: {
       CHECK(instr->HasOutput());
-      RecordTrapInfoIfNeeded(zone(), this, opcode, instr, __ pc_offset());
-      Operand address(i.MemoryOperand());
-      __ DecompressTagged(i.OutputRegister(), address);
-      EmitTSANRelaxedLoadOOLIfNeeded(zone(), this, masm(), address,
-                                     MakeSharedBaseTsanArgument(instr, i), i,
-                                     DetermineStubCallMode(), kTaggedSize);
+      if (HasAddressingMode(instr)) {
+        RecordTrapInfoIfNeeded(zone(), this, opcode, instr, __ pc_offset());
+        Operand address(i.MemoryOperand());
+        __ DecompressTagged(i.OutputRegister(), address);
+        EmitTSANRelaxedLoadOOLIfNeeded(zone(), this, masm(), address,
+                                       MakeSharedBaseTsanArgument(instr, i), i,
+                                       DetermineStubCallMode(), kTaggedSize);
+      } else if (instr->InputAt(0)->IsRegister()) {
+        __ DecompressTagged(i.OutputRegister(), i.InputRegister(0));
+      } else {
+        __ DecompressTagged(i.OutputRegister(), i.InputOperand(0));
+      }
       break;
     }
     case kX64MovqCompressTagged: {
@@ -4805,7 +4829,7 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
       if (UseAvx10_1()) {
         CpuFeatureScope avx10_scope(masm(), AVX10_1);
         DCHECK_EQ(i.OutputSimd128Register(), i.InputSimd128Register(0));
-        if (instr->InputAt(2)->IsSimd128Register()) {
+        if (instr->InputAt(2)->CanBeSimd128Register()) {
           __ vfmadd213ph(i.OutputSimd128Register(), i.InputSimd128Register(1),
                          i.InputSimd128Register(2));
         } else {
@@ -4825,7 +4849,7 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
       if (UseAvx10_1()) {
         CpuFeatureScope avx10_scope(masm(), AVX10_1);
         DCHECK_EQ(i.OutputSimd128Register(), i.InputSimd128Register(0));
-        if (instr->InputAt(2)->IsSimd128Register()) {
+        if (instr->InputAt(2)->CanBeSimd128Register()) {
           __ vfnmadd213ph(i.OutputSimd128Register(), i.InputSimd128Register(1),
                           i.InputSimd128Register(2));
         } else {
@@ -7618,16 +7642,10 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
           this, object, i.MemoryOperand(1), written_value, scratch0, scratch1,
           RecordWriteMode::kValueIsAny, DetermineStubCallMode());
       __ JumpIfSmi(written_value, ool->exit());
-#if V8_ENABLE_STICKY_MARK_BITS_BOOL
-      __ CheckPageFlag(object, scratch0, MemoryChunk::kIncrementalMarking,
-                       not_zero, ool->stub_call());
-      __ CheckMarkBit(object, scratch0, scratch1, carry, ool->entry());
-#else   // !V8_ENABLE_STICKY_MARK_BITS_BOOL
       static_assert(WriteBarrier::kUninterestingPagesCanBeSkipped);
       __ CheckPageFlag(object, scratch0,
                        MemoryChunk::kPointersFromHereAreInterestingMask,
                        not_zero, ool->entry());
-#endif  // !V8_ENABLE_STICKY_MARK_BITS_BOOL
       __ bind(ool->exit());
       break;
     }
@@ -7714,16 +7732,10 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
             RecordWriteMode::kValueIsAny, DetermineStubCallMode());
         __ j(not_equal, ool->exit());
         __ JumpIfSmi(written_value, ool->exit());
-#if V8_ENABLE_STICKY_MARK_BITS_BOOL
-        __ CheckPageFlag(object, scratch0, MemoryChunk::kIncrementalMarking,
-                         not_zero, ool->stub_call());
-        __ CheckMarkBit(object, scratch0, scratch1, carry, ool->entry());
-#else   // !V8_ENABLE_STICKY_MARK_BITS_BOOL
         static_assert(WriteBarrier::kUninterestingPagesCanBeSkipped);
         __ CheckPageFlag(object, scratch0,
                          MemoryChunk::kPointersFromHereAreInterestingMask,
                          not_zero, ool->entry());
-#endif  // !V8_ENABLE_STICKY_MARK_BITS_BOOL
         __ bind(ool->exit());
       }
 
@@ -8639,21 +8651,25 @@ void CodeGenerator::AssembleConstructFrame() {
     Label done;
 
     // If the frame is bigger than the stack, we throw the stack overflow
-    // exception unconditionally. Thereby we can avoid the integer overflow
-    // check in the condition code.
+    // exception unconditionally.
     if (stack_space < static_cast<size_t>(v8_flags.stack_size) * KB) {
+      Label overflow;
       if (stack_space == 0) {
         __ cmpq(rsp, __ StackLimitAsOperand(StackLimitKind::kRealStackLimit));
       } else {
         __ movq(kScratchRegister,
                 __ StackLimitAsOperand(StackLimitKind::kRealStackLimit));
         __ addq(kScratchRegister, Immediate(static_cast<int32_t>(stack_space)));
+        __ j(carry, &overflow, Label::kNear);
         __ cmpq(rsp, kScratchRegister);
       }
       // With 16-byte stack alignment, the slow path below may be a few bytes
       // longer (padding around the calls), so don't rely on a near jump.
       __ j(above_equal, &done,
            V8_X64_16BYTE_STACK_ALIGNMENT_BOOL ? Label::kFar : Label::kNear);
+      if (stack_space != 0) {
+        __ bind(&overflow);
+      }
     }
 
     // rsp is only aligned here if the fixed frame header below rbp
@@ -8762,6 +8778,10 @@ void CodeGenerator::AssembleConstructFrame() {
     DCHECK(offset.from_frame_pointer());
     __ movq(Operand(rbp, offset.offset()), Immediate(0));
   }
+
+  // The complete frame (fixed header, spill slots, callee-saved registers and
+  // return slots) keeps rsp 16-byte aligned (16-byte stack alignment only).
+  __ AssertSpAlignedForCall();
 }
 
 void CodeGenerator::AssembleReturn(InstructionOperand* additional_pop_count) {
@@ -9033,14 +9053,6 @@ void CodeGenerator::SetPendingMove(MoveOperands* move) {
 }
 
 namespace {
-
-bool Is32BitOperand(InstructionOperand* operand) {
-  DCHECK(operand->IsStackSlot() || operand->IsRegister());
-  MachineRepresentation mr = LocationOperand::cast(operand)->representation();
-  return mr == MachineRepresentation::kWord32 ||
-         mr == MachineRepresentation::kCompressed ||
-         mr == MachineRepresentation::kCompressedPointer;
-}
 
 // When we need only 32 bits, move only 32 bits. Benefits:
 // - Save a byte here and there (depending on the destination

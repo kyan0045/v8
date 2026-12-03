@@ -23,7 +23,7 @@
 #include "src/objects/call-site-info.h"
 #include "src/objects/cell.h"
 #include "src/objects/data-handler.h"
-#include "src/objects/embedder-data-array-inl.h"
+#include "src/objects/embedder-data-slot-inl.h"
 #include "src/objects/fixed-array.h"
 #include "src/objects/fixed-primitive-array.h"
 #include "src/objects/foreign-inl.h"
@@ -38,7 +38,6 @@
 #include "src/objects/js-proxy.h"
 #include "src/objects/js-weak-refs.h"
 #include "src/objects/literal-objects.h"
-#include "src/objects/megadom-handler-inl.h"
 #include "src/objects/ordered-hash-table-inl.h"
 #include "src/objects/property-descriptor-object.h"
 #include "src/objects/scope-info-inl.h"
@@ -1394,7 +1393,10 @@ class WasmImportData::BodyDescriptor final : public BodyDescriptorBase {
   static inline void IterateBody(Tagged<Map> map, Tagged<HeapObject> obj,
                                  int object_size, ObjectVisitor* v) {
     IterateProtectedPointer(
-        obj, offsetof(WasmImportData, protected_importing_instance_data_), v);
+        obj,
+        offsetof(WasmImportData,
+                 protected_importing_instance_data_or_wrapper_handle_),
+        v);
     IteratePointer(obj, offsetof(WasmImportData, native_context_), v);
     IteratePointer(obj, offsetof(WasmImportData, callable_), v);
     IteratePointer(obj, offsetof(WasmImportData, wrapper_budget_), v);
@@ -1815,7 +1817,9 @@ class DataHandler::BodyDescriptor final : public BodyDescriptorBase {
 
 // Covers the non-NativeContext leaves (Block / Script / Function / ...),
 // whose slots are all strong. NativeContext has its own descriptor below
-// to cover the weak tail slots that only exist past MIN_CONTEXT_EXTENDED_SLOTS.
+// to cover the inlined EmbedderDataSlots (including their CppHeapPointer
+// fields) and the weak tail slots that only exist past
+// MIN_CONTEXT_EXTENDED_SLOTS.
 class Context::BodyDescriptor final
     : public SuffixRangeBodyDescriptor<OFFSET_OF_DATA_START(Context)> {
  public:
@@ -1832,6 +1836,15 @@ class NativeContext::BodyDescriptor final : public BodyDescriptorBase {
     // Strong fields start at elements[0]; length_ is a Smi before that and
     // doesn't need visitation.
     IteratePointers(obj, OFFSET_OF_DATA_START(Context),
+                    NativeContext::kEmbedderDataOffset, v);
+    for (int i = 0; i < V8_EMBEDDER_DATA_ARRAY_SIZE; ++i) {
+      int offset = NativeContext::GetEmbedderFieldOffset(i);
+      IteratePointer(obj, offset + EmbedderDataSlot::kTaggedPayloadOffset, v);
+      v->VisitCppHeapPointer(
+          obj, obj->RawCppHeapPointerField(
+                   offset + EmbedderDataSlot::kCppHeapPointerOffset));
+    }
+    IteratePointers(obj, NativeContext::kStartOfNativeContextFieldsOffset,
                     NativeContext::kEndOfStrongFieldsOffset, v);
     IterateCustomWeakPointers(obj, NativeContext::kStartOfWeakFieldsOffset,
                               NativeContext::kEndOfWeakFieldsOffset, v);
@@ -1882,26 +1895,6 @@ class CodeWrapper::BodyDescriptor final : public BodyDescriptorBase {
 
   static inline int SizeOf(Tagged<Map> map, Tagged<HeapObject> obj) {
     return sizeof(CodeWrapper);
-  }
-};
-
-class EmbedderDataArray::BodyDescriptor final : public BodyDescriptorBase {
- public:
-  template <typename ObjectVisitor>
-  static inline void IterateBody(Tagged<Map> map, Tagged<HeapObject> obj,
-                                 int object_size, ObjectVisitor* v) {
-    static_assert(kEmbedderDataSlotSize == 2 * kTaggedSize);
-    for (int offset = EmbedderDataArray::OffsetOfElementAt(0);
-         offset < object_size; offset += kEmbedderDataSlotSize) {
-      IteratePointer(obj, offset + EmbedderDataSlot::kTaggedPayloadOffset, v);
-      v->VisitCppHeapPointer(
-          obj, obj->RawCppHeapPointerField(
-                   offset + EmbedderDataSlot::kCppHeapPointerOffset));
-    }
-  }
-
-  static inline int SizeOf(Tagged<Map> map, Tagged<HeapObject> object) {
-    return object->SizeFromMap(map);
   }
 };
 

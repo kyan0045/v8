@@ -347,7 +347,7 @@ void ReturnPreventingTailDuplication(TestInstance& Asm, V<Word32> result) {
 TEST_F(ControlFlowTest, BranchEliminationRespectsInnerMergePredecessorLimit) {
   constexpr std::array kReps = {RegisterRepresentation::Word32(),
                                 RegisterRepresentation::Word32()};
-  constexpr int kInnerPreds = 9;
+  constexpr int kInnerPreds = 6;
   auto test = CreateFromGraph(base::VectorOf(kReps), [](TestInstance& Asm) {
     V<Word32> c1 = Asm.GetParameter<Word32>(0);
     V<Word32> c2 = Asm.GetParameter<Word32>(1);
@@ -520,7 +520,7 @@ TEST_F(ControlFlowTest, BranchEliminationFoldsSmallEmptyForwardingMerge) {
 // ending with a Branch on a Phi (Optimization 2bis).
 TEST_F(ControlFlowTest, BranchEliminationRespectsBranchMergePredecessorLimit) {
   constexpr std::array kReps = {RegisterRepresentation::Word32()};
-  constexpr int kPreds = 9;
+  constexpr int kPreds = 6;
   auto test = CreateFromGraph(base::VectorOf(kReps), [](TestInstance& Asm) {
     V<Word32> c1 = Asm.GetParameter<Word32>(0);
     Label<Word32> branch_merge(&Asm);
@@ -552,33 +552,44 @@ TEST_F(ControlFlowTest, BranchEliminationRespectsBranchMergePredecessorLimit) {
 TEST_F(ControlFlowTest,
        BranchEliminationStopsCloningWhenBranchDestinationsGrow) {
   constexpr std::array kReps = {RegisterRepresentation::Word32(),
+                                RegisterRepresentation::Word32(),
                                 RegisterRepresentation::Word32()};
-  constexpr int kOuterCases = 6;
-  constexpr int kInnerPreds = 6;
+  constexpr int kOuterCases = 5;
+  constexpr int kMidPreds = 3;
+  constexpr int kInnerPreds = 3;
   auto test = CreateFromGraph(base::VectorOf(kReps), [](TestInstance& Asm) {
     V<Word32> c1 = Asm.GetParameter<Word32>(0);
     V<Word32> c2 = Asm.GetParameter<Word32>(1);
+    V<Word32> c3 = Asm.GetParameter<Word32>(2);
     Label<Word32> branch_merge(&Asm);
 
     std::vector<Block*> outer_cases =
         EmitSwitchToNewBlocks(Asm, c1, kOuterCases);
     for (int k = 0; k < kOuterCases; k++) {
       __ Bind(outer_cases[k]);
-      Label<Word32> inner_merge(&Asm);
-      std::vector<Block*> inner_cases =
-          EmitSwitchToNewBlocks(Asm, c2, kInnerPreds);
-      for (int i = 0; i < kInnerPreds; i++) {
-        __ Bind(inner_cases[i]);
-        // Keep distinct values per inner merge so Label::Bind keeps a PhiOp,
-        // and send 35 truthy edges plus a final 0 edge so the branch cannot
-        // fold once cloning stops after 33 predecessors on if_true.
-        int val = (k == kOuterCases - 1 && i == kInnerPreds - 1)
-                      ? 0
-                      : (i == 0 ? 2 : 1);
-        GOTO(inner_merge, val);
+      Label<Word32> mid_merge(&Asm);
+      std::vector<Block*> mid_cases = EmitSwitchToNewBlocks(Asm, c2, kMidPreds);
+      for (int j = 0; j < kMidPreds; j++) {
+        __ Bind(mid_cases[j]);
+        Label<Word32> inner_merge(&Asm);
+        std::vector<Block*> inner_cases =
+            EmitSwitchToNewBlocks(Asm, c3, kInnerPreds);
+        for (int i = 0; i < kInnerPreds; i++) {
+          __ Bind(inner_cases[i]);
+          // Keep distinct values per inner merge so Label::Bind keeps a PhiOp,
+          // and send 44 truthy edges plus a final 0 edge so the branch cannot
+          // fold once cloning stops after 33 predecessors on if_true.
+          int val = (k == kOuterCases - 1 && j == kMidPreds - 1 &&
+                     i == kInnerPreds - 1)
+                        ? 0
+                        : (i == 0 ? 2 : 1);
+          GOTO(inner_merge, val);
+        }
+        BIND(inner_merge, inner_val);
+        GOTO(mid_merge, inner_val);
       }
-      BIND(inner_merge, inner_val);
-      GOTO(branch_merge, inner_val);
+      BIND(mid_merge, mid_val);
+      GOTO(branch_merge, mid_val);
     }
 
     BIND(branch_merge, cond_phi);
@@ -600,7 +611,7 @@ TEST_F(ControlFlowTest,
 // Switch split-edge blocks.
 TEST_F(ControlFlowTest, BranchEliminationRespectsReturnMergePredecessorLimit) {
   constexpr std::array kReps = {RegisterRepresentation::Word32()};
-  constexpr int kPreds = 9;
+  constexpr int kPreds = 6;
   auto test = CreateFromGraph(base::VectorOf(kReps), [](TestInstance& Asm) {
     V<Word32> c1 = Asm.GetParameter<Word32>(0);
     Label<Word32> return_merge(&Asm);
@@ -620,6 +631,227 @@ TEST_F(ControlFlowTest, BranchEliminationRespectsReturnMergePredecessorLimit) {
 
   test.Run<BranchEliminationReducer>();
   ASSERT_EQ(test.CountOp(Opcode::kReturn), 1u);
+  ASSERT_EQ(test.CountOp(Opcode::kPhi), 1u);
+}
+
+TEST_F(ControlFlowTest, SelectLoweringPreservesBranchHint) {
+  for (BranchHint hint :
+       {BranchHint::kNone, BranchHint::kTrue, BranchHint::kFalse}) {
+    constexpr std::array kReps = {RegisterRepresentation::Word32(),
+                                  RegisterRepresentation::Word32(),
+                                  RegisterRepresentation::Word32()};
+    auto test = CreateFromGraph(base::VectorOf(kReps), [hint](
+                                                           TestInstance& Asm) {
+      V<Word32> cond = Asm.GetParameter<Word32>(0);
+      V<Word32> vtrue = Asm.GetParameter<Word32>(1);
+      V<Word32> vfalse = Asm.GetParameter<Word32>(2);
+      __ Return(__ Select(cond, vtrue, vfalse, RegisterRepresentation::Word32(),
+                          hint, SelectOp::Implementation::kForceBranch));
+    });
+
+    test.Run<SelectLoweringReducer>();
+    ASSERT_EQ(test.CountOp(Opcode::kBranch), 1u);
+    for (const Operation& op : test.graph().AllOperations()) {
+      if (const BranchOp* branch = op.TryCast<BranchOp>()) {
+        ASSERT_EQ(branch->hint, hint);
+      }
+    }
+  }
+}
+
+// Checks that BranchElimination clones a merge block whose Branch condition
+// is a Comparison over a Phi of constants (Optimization 2bis /
+// CanBeConstantFolded), so MachineOptimizationReducer constant-folds the
+// Branch away.
+TEST_F(ControlFlowTest, BranchEliminationFoldsComparisonOnConstantPhi) {
+  constexpr std::array kReps = {RegisterRepresentation::Word32()};
+  auto test = CreateFromGraph(base::VectorOf(kReps), [](TestInstance& Asm) {
+    V<Word32> c = Asm.GetParameter<Word32>(0);
+    Label<Word32> merge(&Asm);
+
+    IF (c) {
+      GOTO(merge, 10);
+    } ELSE {
+      GOTO(merge, 20);
+    }
+
+    BIND(merge, val);
+    IF (__ Word32Equal(val, 10)) {
+      __ Return(__ Word32Constant(1));
+    } ELSE {
+      __ Return(__ Word32Constant(2));
+    }
+  });
+
+  ASSERT_EQ(test.CountOp(Opcode::kBranch), 2u);
+  ASSERT_EQ(test.CountOp(Opcode::kComparison), 1u);
+  ASSERT_EQ(test.CountOp(Opcode::kPhi), 1u);
+
+  test.Run<MachineOptimizationReducer, BranchEliminationReducer>();
+  ASSERT_EQ(test.CountOp(Opcode::kBranch), 1u);
+  ASSERT_EQ(test.CountOp(Opcode::kComparison), 0u);
+  ASSERT_EQ(test.CountOp(Opcode::kPhi), 0u);
+}
+
+// Checks that when SelectLowering lowers a Select feeding into a merge Phi
+// whose value is compared against a constant in a Branch, BranchElimination
+// inlines the inner Phi+Goto merge and folds the outer comparison Branch away
+// in a single pass.
+TEST_F(ControlFlowTest, SelectLoweringBranchOnComparisonFolding) {
+  constexpr std::array kReps = {RegisterRepresentation::Word32(),
+                                RegisterRepresentation::Word32()};
+  auto test = CreateFromGraph(base::VectorOf(kReps), [](TestInstance& Asm) {
+    V<Word32> c1 = Asm.GetParameter<Word32>(0);
+    V<Word32> c2 = Asm.GetParameter<Word32>(1);
+    Label<Word32> merge(&Asm);
+
+    IF (c1) {
+      GOTO(merge, 1);
+    } ELSE {
+      GOTO(merge,
+           __ Conditional(c2, __ Word32Constant(1), __ Word32Constant(0)));
+    }
+
+    BIND(merge, val);
+    IF (__ Word32Equal(val, 1)) {
+      __ Return(__ Word32Constant(10));
+    } ELSE {
+      __ Return(__ Word32Constant(20));
+    }
+  });
+
+  test.Run<SelectLoweringReducer>();
+  ASSERT_EQ(test.CountOp(Opcode::kBranch), 3u);
+  ASSERT_EQ(test.CountOp(Opcode::kComparison), 1u);
+  ASSERT_EQ(test.CountOp(Opcode::kPhi), 2u);
+
+  test.Run<MachineOptimizationReducer, BranchEliminationReducer>();
+  ASSERT_EQ(test.CountOp(Opcode::kBranch), 2u);
+  ASSERT_EQ(test.CountOp(Opcode::kComparison), 0u);
+  ASSERT_EQ(test.CountOp(Opcode::kPhi), 0u);
+}
+
+// Checks that BranchElimination does not clone a merge block when its Branch
+// condition only depends on constants without going through a Phi.
+TEST_F(ControlFlowTest, BranchEliminationDoesNotCloneConstantOnlyComparison) {
+  constexpr std::array kReps = {RegisterRepresentation::Word32()};
+  auto test = CreateFromGraph(base::VectorOf(kReps), [](TestInstance& Asm) {
+    V<Word32> p = Asm.GetParameter<Word32>(0);
+    V<Word32> c1 = __ Word32Constant(42);
+    Label<Word32> merge(&Asm);
+
+    IF (p) {
+      GOTO(merge, 1);
+    } ELSE {
+      GOTO(merge, 2);
+    }
+
+    BIND(merge, unrelated_phi);
+    V<Word32> c2 = __ Word32Constant(18);
+    IF (__ Word32Equal(c1, c2)) {
+      ReturnPreventingTailDuplication(Asm, unrelated_phi);
+    } ELSE {
+      __ Return(__ Word32Add(unrelated_phi, 1));
+    }
+  });
+
+  ASSERT_EQ(test.CountOp(Opcode::kBranch), 2u);
+  ASSERT_EQ(test.CountOp(Opcode::kComparison), 1u);
+
+  test.Run<BranchEliminationReducer>();
+  ASSERT_EQ(test.CountOp(Opcode::kBranch), 2u);
+  ASSERT_EQ(test.CountOp(Opcode::kComparison), 1u);
+}
+
+TEST_F(ControlFlowTest, BranchEliminationDoesNotCloneSingleConstantBranch) {
+  constexpr std::array kReps = {RegisterRepresentation::Word32()};
+  auto test = CreateFromGraph(base::VectorOf(kReps), [](TestInstance& Asm) {
+    V<Word32> p = Asm.GetParameter<Word32>(0);
+    Label<Word32> merge(&Asm);
+
+    IF (p) {
+      GOTO(merge, 1);
+    } ELSE {
+      GOTO(merge, 2);
+    }
+
+    BIND(merge, unrelated_phi);
+    V<Word32> cst = __ Word32Constant(1);
+    IF (cst) {
+      ReturnPreventingTailDuplication(Asm, unrelated_phi);
+    } ELSE {
+      __ Return(__ Word32Add(unrelated_phi, 1));
+    }
+  });
+
+  ASSERT_EQ(test.CountOp(Opcode::kBranch), 2u);
+
+  test.Run<BranchEliminationReducer>();
+  ASSERT_EQ(test.CountOp(Opcode::kBranch), 2u);
+}
+
+TEST_F(ControlFlowTest,
+       BranchEliminationDoesNotConstantFoldInUnlikelyBranchTarget) {
+  constexpr std::array kReps = {RegisterRepresentation::Word32(),
+                                RegisterRepresentation::Word32()};
+  auto test = CreateFromGraph(base::VectorOf(kReps), [](TestInstance& Asm) {
+    V<Word32> c = Asm.GetParameter<Word32>(0);
+    V<Word32> v = Asm.GetParameter<Word32>(1);
+    Label<Word32> merge(&Asm);
+
+    IF (UNLIKELY(c)) {
+      GOTO(merge, 10);
+    } ELSE {
+      GOTO(merge, v);
+    }
+
+    BIND(merge, val);
+    IF (__ Word32Equal(val, 10)) {
+      ReturnPreventingTailDuplication(Asm, val);
+    } ELSE {
+      __ Return(__ Word32Add(val, 1));
+    }
+  });
+
+  ASSERT_EQ(test.CountOp(Opcode::kBranch), 2u);
+  ASSERT_EQ(test.CountOp(Opcode::kComparison), 1u);
+  ASSERT_EQ(test.CountOp(Opcode::kPhi), 1u);
+
+  test.Run<MachineOptimizationReducer, BranchEliminationReducer>();
+  ASSERT_EQ(test.CountOp(Opcode::kBranch), 2u);
+  ASSERT_EQ(test.CountOp(Opcode::kComparison), 1u);
+  ASSERT_EQ(test.CountOp(Opcode::kPhi), 1u);
+}
+
+TEST_F(ControlFlowTest,
+       BranchEliminationRespectsConstantFoldMergePredecessorLimit) {
+  constexpr std::array kReps = {RegisterRepresentation::Word32()};
+  constexpr int kPreds = 6;
+  auto test = CreateFromGraph(base::VectorOf(kReps), [](TestInstance& Asm) {
+    V<Word32> c = Asm.GetParameter<Word32>(0);
+    Label<Word32> merge(&Asm);
+
+    std::vector<Block*> destinations = EmitSwitchToNewBlocks(Asm, c, kPreds);
+    for (int i = 0; i < kPreds; i++) {
+      __ Bind(destinations[i]);
+      GOTO(merge, i == 0 ? 10 : 20);
+    }
+
+    BIND(merge, val);
+    IF (__ Word32Equal(val, 10)) {
+      __ Return(__ Word32Constant(1));
+    } ELSE {
+      __ Return(__ Word32Constant(2));
+    }
+  });
+
+  ASSERT_EQ(test.CountOp(Opcode::kBranch), 1u);
+  ASSERT_EQ(test.CountOp(Opcode::kComparison), 1u);
+  ASSERT_EQ(test.CountOp(Opcode::kPhi), 1u);
+
+  test.Run<MachineOptimizationReducer, BranchEliminationReducer>();
+  ASSERT_EQ(test.CountOp(Opcode::kBranch), 1u);
+  ASSERT_EQ(test.CountOp(Opcode::kComparison), 1u);
   ASSERT_EQ(test.CountOp(Opcode::kPhi), 1u);
 }
 

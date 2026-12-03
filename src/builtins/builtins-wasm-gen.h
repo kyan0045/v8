@@ -36,6 +36,13 @@ class WasmBuiltinsAssembler : public CodeStubAssembler {
   TNode<Float64T> StringToFloat64(TNode<String>);
 
   TNode<BoolT> InSharedSpace(TNode<HeapObject>);
+
+  TNode<Object> LoadWasmRefFromSlot(TNode<Object> object,
+                                    TNode<IntPtrT> offset);
+
+  TNode<Object> SelectCallIndirectTarget(TNode<BoolT> is_same_instance,
+                                         TNode<Smi> same_instance_target,
+                                         TNode<Symbol> cross_instance_symbol);
 };
 
 }  // namespace internal

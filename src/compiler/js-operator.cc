@@ -749,6 +749,23 @@ size_t hash_value(ForOfNextParameters const& p) {
   return FeedbackSource::Hash()(p.callFeedback());
 }
 
+size_t hash_value(ToObjectMode mode) { return static_cast<uint8_t>(mode); }
+
+std::ostream& operator<<(std::ostream& os, ToObjectMode mode) {
+  switch (mode) {
+    case ToObjectMode::kExplicit:
+      return os << "Explicit";
+    case ToObjectMode::kForInOrWith:
+      return os << "ForInOrWith";
+  }
+  UNREACHABLE();
+}
+
+ToObjectMode ToObjectModeOf(const Operator* op) {
+  DCHECK_EQ(IrOpcode::kJSToObject, op->opcode());
+  return OpParameter<ToObjectMode>(op);
+}
+
 size_t hash_value(ForInMode const& mode) { return static_cast<uint8_t>(mode); }
 
 std::ostream& operator<<(std::ostream& os, ForInMode const& mode) {
@@ -863,7 +880,6 @@ Type JSWasmCallNode::TypeForWasmReturnKind(wasm::ValueKind kind) {
   V(ToBigInt, Operator::kNoProperties, 1, 1)                             \
   V(ToBigIntConvertNumber, Operator::kNoProperties, 1, 1)                \
   V(ToNumeric, Operator::kNoProperties, 1, 1)                            \
-  V(ToObject, Operator::kFoldable, 1, 1)                                 \
   V(ToString, Operator::kNoProperties, 1, 1)                             \
   V(Create, Operator::kNoProperties, 2, 1)                               \
   V(CreateIterResultObject, Operator::kEliminatable, 2, 1)               \
@@ -885,7 +901,8 @@ Type JSWasmCallNode::TypeForWasmReturnKind(wasm::ValueKind kind) {
   V(StoreMessage, Operator::kNoRead | Operator::kNoThrow, 1, 0)          \
   V(GeneratorRestoreContinuation, Operator::kNoThrow, 1, 1)              \
   V(GeneratorRestoreContextNoCell, Operator::kNoThrow, 1, 1)             \
-  V(GeneratorRestoreInputOrDebugPos, Operator::kNoThrow, 1, 1)           \
+  /* Clears input_ to undefined; must NOT have kNoWrite. */              \
+  V(GeneratorRestoreInput, Operator::kNoThrow, 1, 1)                     \
   V(Debugger, Operator::kNoProperties, 0, 0)                             \
   V(FulfillPromise, Operator::kNoDeopt | Operator::kNoThrow, 2, 1)       \
   V(PerformPromiseThen, Operator::kNoDeopt | Operator::kNoThrow, 4, 1)   \
@@ -910,6 +927,14 @@ struct JSOperatorGlobalCache final {
   Name##Operator k##Name##Operator;
   CACHED_OP_LIST(CACHED_OP)
 #undef CACHED_OP
+
+  struct ToObjectOperator final : public Operator1<ToObjectMode> {
+    explicit ToObjectOperator(ToObjectMode mode)
+        : Operator1<ToObjectMode>(IrOpcode::kJSToObject, Operator::kFoldable,
+                                  "JSToObject", 1, 1, 1, 1, 1, 2, mode) {}
+  };
+  ToObjectOperator kToObjectExplicitOperator{ToObjectMode::kExplicit};
+  ToObjectOperator kToObjectForInOrWithOperator{ToObjectMode::kForInOrWith};
 };
 
 namespace {
@@ -925,6 +950,16 @@ JSOperatorBuilder::JSOperatorBuilder(Zone* zone)
   }
 CACHED_OP_LIST(CACHED_OP)
 #undef CACHED_OP
+
+const Operator* JSOperatorBuilder::ToObject(ToObjectMode mode) {
+  switch (mode) {
+    case ToObjectMode::kExplicit:
+      return &cache_.kToObjectExplicitOperator;
+    case ToObjectMode::kForInOrWith:
+      return &cache_.kToObjectForInOrWithOperator;
+  }
+  UNREACHABLE();
+}
 
 #define UNOP_WITH_EMBEDDED_FEEDBACK(JSName, Name)                             \
   const Operator* JSOperatorBuilder::Name(BinaryOperationHint hint) {         \
@@ -982,9 +1017,9 @@ const Operator* JSOperatorBuilder::DefineKeyedOwnPropertyInLiteral(
   FeedbackParameter parameters(feedback);
   return zone()->New<Operator1<FeedbackParameter>>(  // --
       IrOpcode::kJSDefineKeyedOwnPropertyInLiteral,
-      Operator::kNoThrow,                   // opcode
+      Operator::kNoProperties,              // opcode
       "JSDefineKeyedOwnPropertyInLiteral",  // name
-      kArity, 1, 1, 0, 1, 1,                // counts
+      kArity, 1, 1, 0, 1, 2,                // counts
       parameters);                          // parameter
 }
 
@@ -998,9 +1033,9 @@ const Operator* JSOperatorBuilder::StoreInArrayLiteral(
   FeedbackParameter parameters(feedback);
   return zone()->New<Operator1<FeedbackParameter>>(  // --
       IrOpcode::kJSStoreInArrayLiteral,
-      Operator::kNoThrow,       // opcode
+      Operator::kNoProperties,  // opcode
       "JSStoreInArrayLiteral",  // name
-      kArity, 1, 1, 0, 1, 1,    // counts
+      kArity, 1, 1, 0, 1, 2,    // counts
       parameters);              // parameter
 }
 
@@ -1070,7 +1105,7 @@ const Operator* JSOperatorBuilder::CallRuntime(
 
 const Operator* JSOperatorBuilder::CallRuntime(
     const Runtime::Function* f, size_t arity, Operator::Properties properties) {
-  CallRuntimeParameters parameters(f->function_id, arity);
+  CallRuntimeParameters parameters(f->function_id(), arity);
   DCHECK(f->nargs == -1 || f->nargs == static_cast<int>(parameters.arity()));
   return zone()->New<Operator1<CallRuntimeParameters>>(  // --
       IrOpcode::kJSCallRuntime, properties,              // opcode
@@ -1246,7 +1281,7 @@ const Operator* JSOperatorBuilder::GeneratorStore(int register_count) {
   return zone()->New<Operator1<int>>(                   // --
       IrOpcode::kJSGeneratorStore, Operator::kNoThrow,  // opcode
       "JSGeneratorStore",                               // name
-      3 + register_count, 1, 1, 0, 1, 0,                // counts
+      2 + register_count, 1, 1, 0, 1, 0,                // counts
       register_count);                                  // parameter
 }
 
@@ -1378,7 +1413,7 @@ const Operator* JSOperatorBuilder::HasContextExtension(size_t depth) {
       IrOpcode::kJSHasContextExtension,         // opcode
       Operator::kNoWrite | Operator::kNoThrow,  // flags
       "JSHasContextExtension",                  // name
-      0, 1, 0, 1, 1, 0,                         // counts
+      0, 1, 1, 1, 1, 0,                         // counts
       depth);                                   // parameter
 }
 
@@ -1389,7 +1424,7 @@ const Operator* JSOperatorBuilder::LoadContextNoCell(size_t depth, size_t index,
       IrOpcode::kJSLoadContextNoCell,            // opcode
       Operator::kNoWrite | Operator::kNoThrow,   // flags
       "JSLoadContextNoCell",                     // name
-      0, 1, 0, 1, 1, 0,                          // counts
+      0, 1, 1, 1, 1, 0,                          // counts
       access);                                   // parameter
 }
 

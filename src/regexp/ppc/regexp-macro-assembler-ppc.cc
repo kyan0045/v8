@@ -166,8 +166,7 @@ void RegExpMacroAssemblerPPC::Backtrack() {
     __ LoadU64(r3, MemOperand(frame_pointer(), kBacktrackCountOffset));
     __ addi(r3, r3, Operand(1));
     __ StoreU64(r3, MemOperand(frame_pointer(), kBacktrackCountOffset));
-    __ mov(r0, Operand(backtrack_limit()));
-    __ CmpS64(r3, r0);
+    __ CmpS64(r3, Operand(backtrack_limit()));
     __ bne(&next);
 
     // Backtrack limit exceeded.
@@ -303,7 +302,7 @@ void RegExpMacroAssemblerPPC::CheckNotBackReferenceIgnoreCase(
     __ beq(&fail);
 
     __ bind(&loop_check);
-    __ CmpS64(r3, r4);
+    __ CmpU64(r3, r4);
     __ blt(&loop);
     __ b(&success);
 
@@ -427,7 +426,7 @@ void RegExpMacroAssemblerPPC::CheckNotBackReference(int start_reg,
   }
   __ CmpS64(r6, r25);
   BranchOrBacktrack(ne, on_no_match);
-  __ CmpS64(r3, r4);
+  __ CmpU64(r3, r4);
   __ blt(&loop);
 
   // Move current character position to position after match.
@@ -746,8 +745,12 @@ DirectHandle<HeapObject> RegExpMacroAssemblerPPC::GetCode(
 
     RegList argument_registers = {r3, r4, r5, r6, r7, r8, r9, r10};
     // Also push the frame marker.
-    __ mov(r0, Operand(StackFrame::TypeToMarker(StackFrame::IRREGEXP)));
-    __ push(r0);
+    {
+      UseScratchRegisterScope temps(masm_.get());
+      Register scratch = temps.Acquire();
+      __ mov(scratch, Operand(StackFrame::TypeToMarker(StackFrame::IRREGEXP)));
+      __ push(scratch);
+    }
     __ MultiPush(argument_registers);
 
     static_assert(kSuccessfulCapturesOffset ==
@@ -834,8 +837,10 @@ DirectHandle<HeapObject> RegExpMacroAssemblerPPC::GetCode(
     __ LoadU64(r4, MemOperand(frame_pointer(), kStartIndexOffset));
     __ subi(r3, current_input_offset(), Operand(char_size()));
     if (mode() == UC16) {
-      __ ShiftLeftU64(r0, r4, Operand(1));
-      __ sub(r3, r3, r0);
+      UseScratchRegisterScope temps(masm_.get());
+      Register scratch = temps.Acquire();
+      __ ShiftLeftU64(scratch, r4, Operand(1));
+      __ sub(r3, r3, scratch);
     } else {
       __ sub(r3, r3, r4);
     }

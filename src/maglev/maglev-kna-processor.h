@@ -107,7 +107,7 @@ class RecomputeKnownNodeAspectsProcessor {
                 << "## Forward KNA:" << TraceNewline{} << *known_node_aspects_
                 << TraceNewline{} << "## Backward KNA:" << TraceNewline{}
                 << *backedge_known_node_aspects);
-      backedge_known_node_aspects->UnwrapIdentitiesAndPhisInKeys();
+      backedge_known_node_aspects->UnwrapAliasesInKeys();
       known_node_aspects_->MergeForLoop(
           *backedge_known_node_aspects, zone(),
           block->state()->AsLoopHeader()->loop_effects(),
@@ -154,7 +154,7 @@ class RecomputeKnownNodeAspectsProcessor {
         DCHECK_GE(phi->input_count(), 1);
         NodeType new_type = NodeType::kNone;
         for (int i = 0; i < phi->input_count(); ++i) {
-          ValueNode* input = phi->input_node(i)->UnwrapIdentities();
+          ValueNode* input = phi->input_node(i)->UnwrapAliases();
           NodeType input_type =
               known_node_aspects_->GetTypeUnchecked(broker(), input);
           new_type = UnionType(new_type, input_type);
@@ -359,22 +359,33 @@ class RecomputeKnownNodeAspectsProcessor {
     return RecordType(node->input_node(0), NodeType::kNumber);
   }
 
-#define SAFE_CONVERSION_LIST(V)                                            \
-  V(CheckedSmiUntag, int32, Smi)                                           \
-  V(CheckedSmiTagInt32, tagged, Smi)                                       \
-  V(CheckedSmiTagUint32, tagged, Smi)                                      \
-  V(CheckedSmiTagIntPtr, tagged, Smi)                                      \
-  V(CheckedSmiTagFloat64, tagged, Smi)                                     \
-  V(TruncateCheckedNumberOrOddballToInt32, truncated_int32_to_number,      \
-    NumberOrOddball)                                                       \
-  V(CheckedUint32ToInt32, int32, Number)                                   \
-  V(CheckedIntPtrToInt32, int32, Number)                                   \
-  V(CheckedFloat64ToInt32, int32, Number)                                  \
-  V(CheckedHoleyFloat64ToInt32, int32, Number)                             \
-  V(CheckedNumberToInt32, int32, Number)                                   \
-  V(CheckedNumberToFloat64, float64, Number)                               \
-  V(CheckedHoleyFloat64ToFloat64, float64, Number)                         \
-  V(ChangeInt32ToFloat64, float64, Number)                                 \
+  ProcessResult ProcessNode(CheckedHoleyFloat64ToUint32* node) {
+    return RecordType(node->input_node(0), NodeType::kNumber);
+  }
+
+  ProcessResult ProcessNode(CheckedHoleyFloat64ToIndex* node) {
+    return RecordType(node->input_node(0), NodeType::kNumber);
+  }
+
+#define SAFE_CONVERSION_LIST(V)                                       \
+  V(CheckedSmiUntag, int32, Smi)                                      \
+  V(CheckedSmiTagInt32, tagged, Smi)                                  \
+  V(CheckedSmiTagUint32, tagged, Smi)                                 \
+  V(CheckedSmiTagIntPtr, tagged, Smi)                                 \
+  V(CheckedSmiTagFloat64, tagged, Smi)                                \
+  V(CheckedSmiTagHoleyFloat64, tagged, Smi)                           \
+  V(TruncateCheckedNumberOrOddballToInt32, truncated_int32_to_number, \
+    NumberOrOddball)                                                  \
+  V(CheckedUint32ToInt32, int32, Number)                              \
+  V(CheckedIntPtrToInt32, int32, Number)                              \
+  V(CheckedFloat64ToInt32, int32, Number)                             \
+  V(CheckedFloat64ToSmiSizedInt32, int32, Smi)                        \
+  V(CheckedHoleyFloat64ToInt32, int32, Number)                        \
+  V(CheckedHoleyFloat64ToSmiSizedInt32, int32, Smi)                   \
+  V(CheckedNumberToInt32, int32, Number)                              \
+  V(CheckedNumberToFloat64, float64, Number)                          \
+  V(CheckedHoleyFloat64ToFloat64, float64, Number)                    \
+  V(ChangeInt32ToFloat64, float64, Number)                            \
   V(ChangeInt32ToHoleyFloat64, holey_float64, Number)
 
 #define DECLARE_ProcessNode(Node, Alt, Type) \
@@ -421,6 +432,40 @@ class RecomputeKnownNodeAspectsProcessor {
   // NodeType::kNumber without oddballs.
 #undef PROCESS_UNSAFE_CONV
 
+  // Records a Smi-canonicalizing tagging conversion `tagged` as the tagged
+  // alternative of its input, so a later tagging use can reuse it.
+  template <typename NodeT>
+  void RegisterTaggedAlternative(NodeT* tagged) {
+    if constexpr (requires { tagged->conversion_mode(); }) {
+      // GetTaggedValue only creates Smi-canonicalizing taggings, so a
+      // kForceHeapNumber tagging must not become the tagged alternative.
+      // TODO(b/496266449): This might need revisiting if we encode Sminess in
+      // the representation rather than in the type.
+      if (tagged->conversion_mode() == NumberConversionMode::kForceHeapNumber) {
+        return;
+      }
+    }
+    // Like in GetTaggedValue, an existing tagged alternative is kept, even if
+    // the input later gets a Smi type and an UnsafeSmiTag would be possible.
+    NodeInfo* info = GetOrCreateInfoFor(tagged->input_node(0));
+    if (!info->alternative().tagged()) {
+      info->alternative().set_tagged(tagged);
+    }
+  }
+
+#define PROCESS_TAGGING_CONV(Node)        \
+  ProcessResult ProcessNode(Node* node) { \
+    RegisterTaggedAlternative(node);      \
+    return ProcessResult::kContinue;      \
+  }
+  PROCESS_TAGGING_CONV(Int32ToNumber)
+  PROCESS_TAGGING_CONV(Uint32ToNumber)
+  PROCESS_TAGGING_CONV(IntPtrToNumber)
+  PROCESS_TAGGING_CONV(Float64ToTagged)
+  PROCESS_TAGGING_CONV(HoleyFloat64ToTagged)
+  PROCESS_TAGGING_CONV(ReturnedValue)
+#undef PROCESS_TAGGING_CONV
+
   ProcessResult ProcessNode(CheckMaps* node) {
     // Re-establish map knowledge implied by an emitted check, so that later
     // phases re-running check building (e.g. the graph optimizer) do not
@@ -436,6 +481,10 @@ class RecomputeKnownNodeAspectsProcessor {
     return RecordMaps(node->ReceiverInput().node(), node->maps());
   }
 
+  ProcessResult ProcessNode(CheckMapsWithAlreadyLoadedMap* node) {
+    return RecordMaps(node->ReceiverInput().node(), node->maps());
+  }
+
   ProcessResult ProcessNode(StoreMap* node) {
     compiler::MapRef map = node->map();
     ValueNode* object = node->ValueInput().node();
@@ -447,6 +496,21 @@ class RecomputeKnownNodeAspectsProcessor {
     if (!map.is_stable()) {
       known_node_aspects().MarkSideEffectsRequireInvalidation();
     }
+    return ProcessResult::kContinue;
+  }
+
+  ProcessResult ProcessNode(EnsureWritableFastElements* node) {
+    compiler::MapRef fixed_array_map = broker()->fixed_array_map();
+    DCHECK(fixed_array_map.is_stable());
+    if (!GetOrCreateInfoFor(node)->SetPossibleMaps(
+            PossibleMaps{fixed_array_map}, false,
+            StaticTypeForMap(fixed_array_map, broker()), broker(),
+            known_node_aspects())) {
+      return OnContradiction();
+    }
+    known_node_aspects().RecordLoadedProperty(PropertyConstness::kMutable,
+                                              PropertyKey::Elements(),
+                                              node->ObjectInput().node(), node);
     return ProcessResult::kContinue;
   }
 
@@ -466,9 +530,9 @@ class RecomputeKnownNodeAspectsProcessor {
       }
     }
     if (!node->property_key().is_none()) {
-      auto& props_for_key = known_node_aspects().GetLoadedPropertiesForKey(
-          node->constness(), node->property_key());
-      props_for_key[node->ValueInput().node()] = node;
+      known_node_aspects().RecordLoadedProperty(
+          node->constness(), node->property_key(), node->ValueInput().node(),
+          node);
     }
     return ProcessResult::kContinue;
   }
@@ -483,9 +547,9 @@ class RecomputeKnownNodeAspectsProcessor {
     PropertyConstness constness = v8_flags.track_array_buffer_views
                                       ? PropertyConstness::kMutable
                                       : PropertyConstness::kConst;
-    auto& props_for_key = known_node_aspects().GetLoadedPropertiesForKey(
-        constness, PropertyKey::ArrayBufferViewByteLength());
-    props_for_key[node->ValueInput().node()] = node;
+    known_node_aspects().RecordLoadedProperty(
+        constness, PropertyKey::ArrayBufferViewByteLength(),
+        node->ValueInput().node(), node);
     return ProcessResult::kContinue;
   }
 
@@ -493,9 +557,9 @@ class RecomputeKnownNodeAspectsProcessor {
     PropertyConstness constness = v8_flags.track_array_buffer_views
                                       ? PropertyConstness::kMutable
                                       : PropertyConstness::kConst;
-    auto& props_for_key = known_node_aspects().GetLoadedPropertiesForKey(
-        constness, PropertyKey::ArrayBufferViewDataPointer());
-    props_for_key[node->ValueInput().node()] = node;
+    known_node_aspects().RecordLoadedProperty(
+        constness, PropertyKey::ArrayBufferViewDataPointer(),
+        node->ValueInput().node(), node);
     return ProcessResult::kContinue;
   }
 
@@ -504,9 +568,9 @@ class RecomputeKnownNodeAspectsProcessor {
       PropertyConstness constness = v8_flags.track_array_buffer_views
                                         ? PropertyConstness::kMutable
                                         : PropertyConstness::kConst;
-      auto& props_for_key = known_node_aspects().GetLoadedPropertiesForKey(
-          constness, PropertyKey::TypedArrayLength());
-      props_for_key[node->ValueInput().node()] = node;
+      known_node_aspects().RecordLoadedProperty(
+          constness, PropertyKey::TypedArrayLength(), node->ValueInput().node(),
+          node);
     }
     return ProcessResult::kContinue;
   }
@@ -538,16 +602,16 @@ class RecomputeKnownNodeAspectsProcessor {
       known_node_aspects().ClearLoadedPropertiesForKey(
           PropertyKey(node->property_key().name()));
     }
-    auto& props_for_key = known_node_aspects().GetLoadedPropertiesForKey(
-        PropertyConstness::kMutable, node->property_key());
     // We don't do any aliasing analysis, so stores clobber all other cached
     // loads of a property with that key. We only need to do this for
     // non-constant properties, since constant properties are known not to
     // change and therefore can't be clobbered.
     // TODO(leszeks): Do some light aliasing analysis here, e.g. checking
     // whether there's an intersection of known maps.
-    props_for_key.clear();
-    props_for_key[node->ObjectInput().node()] = node->ValueInput().node();
+    known_node_aspects().ClearLoadedPropertiesForKey(node->property_key());
+    known_node_aspects().RecordLoadedProperty(
+        PropertyConstness::kMutable, node->property_key(),
+        node->ObjectInput().node(), node->ValueInput().node());
   }
 
   ProcessResult ProcessNode(StoreTaggedFieldNoWriteBarrier* node) {
@@ -617,9 +681,17 @@ class RecomputeKnownNodeAspectsProcessor {
     return RecordType(node->input_node(0), node->asserted_type());
   }
 
-  ProcessResult ProcessNode(CheckInt32IsSmi* node) {
-    return RecordType(node->input_node(0), NodeType::kSmi);
+#define PROCESS_SMI_CHECK(Node)                             \
+  ProcessResult ProcessNode(Node* node) {                   \
+    return RecordType(node->input_node(0), NodeType::kSmi); \
   }
+  PROCESS_SMI_CHECK(CheckedSmiSizedInt32)
+  PROCESS_SMI_CHECK(CheckInt32IsSmi)
+  PROCESS_SMI_CHECK(CheckUint32IsSmi)
+  PROCESS_SMI_CHECK(CheckIntPtrIsSmi)
+  PROCESS_SMI_CHECK(CheckFloat64IsSmi)
+  PROCESS_SMI_CHECK(CheckHoleyFloat64IsSmi)
+#undef PROCESS_SMI_CHECK
 
   ProcessResult ProcessNode(Node* node) { return ProcessResult::kContinue; }
 };

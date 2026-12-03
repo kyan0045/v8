@@ -933,6 +933,7 @@ bool operator==(AssertNotNullParameters const& lhs,
   V(ChangeTaggedToUint32, Operator::kNoProperties, 1, 0)                     \
   V(ChangeTaggedToFloat64, Operator::kNoProperties, 1, 0)                    \
   V(ChangeTaggedToTaggedSigned, Operator::kNoProperties, 1, 0)               \
+  V(ChangeTaggedToTaggedPointer, Operator::kNoProperties, 1, 0)              \
   V(ChangeSmiOrHoleToFloat64, Operator::kNoProperties, 1, 0)                 \
   V(ChangeNumberOrHoleToFloat64, Operator::kNoProperties, 1, 0)              \
   V(ChangeFloat64ToTaggedPointer, Operator::kNoProperties, 1, 0)             \
@@ -2440,6 +2441,25 @@ bool operator==(CheckBoundsParameters const& lhs,
 
 size_t hash_value(CheckBoundsParameters const& p) {
   return base::hash_combine(hash_value(p.check_parameters()), p.flags());
+}
+
+std::ostream& operator<<(std::ostream& os, CheckBoundsFlags flags) {
+  if (!flags) return os << "None";
+  constexpr std::pair<CheckBoundsFlag, const char*> kFlagNames[] = {
+      {CheckBoundsFlag::kConvertStringAndMinusZero,
+       "ConvertStringAndMinusZero"},
+      {CheckBoundsFlag::kAbortOnOutOfBounds, "AbortOnOutOfBounds"},
+      {CheckBoundsFlag::kAllow64BitBounds, "Allow64BitBounds"},
+      {CheckBoundsFlag::kSpeculativeBoundsCheck, "SpeculativeBoundsCheck"},
+  };
+  const char* separator = "";
+  for (const auto& [flag, name] : kFlagNames) {
+    if (flags & flag) {
+      os << separator << name;
+      separator = " | ";
+    }
+  }
+  return os;
 }
 
 std::ostream& operator<<(std::ostream& os, CheckBoundsParameters const& p) {

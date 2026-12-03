@@ -359,11 +359,13 @@ namespace v8::internal {
   V(CompileBackgroundBaseline)                 \
   V(CompileBackgroundBaselineBuild)            \
   V(CompileBackgroundBaselinePreVisit)         \
+  V(CompileBackgroundBaselineSelectRegCache)   \
   V(CompileBackgroundBaselineVisit)            \
   V(CompileBaseline)                           \
   V(CompileBaselineBuild)                      \
   V(CompileBaselineFinalization)               \
   V(CompileBaselinePreVisit)                   \
+  V(CompileBaselineSelectRegCache)             \
   V(CompileBaselineVisit)                      \
   V(CompileCollectSourcePositions)             \
   V(CompileDeserialize)                        \
@@ -464,6 +466,7 @@ namespace v8::internal {
   V(KeyedStoreIC_StoreFastElementStub)            \
   V(LoadGlobalIC_LoadScriptContextField)          \
   V(LoadGlobalIC_SlowStub)                        \
+  V(LoadIC_FunctionNameStub)                      \
   V(LoadIC_FunctionPrototypeStub)                 \
   V(LoadIC_HandlerCacheHit_Accessor)              \
   V(LoadIC_LoadAccessorDH)                        \

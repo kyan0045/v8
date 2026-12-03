@@ -1255,26 +1255,6 @@ void MacroAssembler::RecordWrite(Register object, Register slot_address,
     // The indirect pointer write barrier is only enabled during marking.
     JumpIfNotMarking(&done);
   } else {
-#if V8_ENABLE_STICKY_MARK_BITS_BOOL
-    DCHECK(!AreAliased(kScratchRegister, object, slot_address, value));
-    Label stub_call;
-
-    JumpIfMarking(&stub_call);
-
-    // Save the slot_address in the xmm scratch register.
-    movq(kScratchDoubleReg, slot_address);
-    Register scratch0 = slot_address;
-    CheckMarkBit(object, kScratchRegister, scratch0, carry, &done);
-#if CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
-    JumpIfUnsignedLessThan(value, kContiguousReadOnlyReservationSize, &done);
-#else   // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
-    CheckPageFlag(value, kScratchRegister, MemoryChunk::kIsInReadOnlyHeapMask,
-                  not_zero, &done, Label::kFar);
-#endif  // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
-    CheckMarkBit(value, kScratchRegister, scratch0, carry, &done);
-    movq(slot_address, kScratchDoubleReg);
-    bind(&stub_call);
-#else   // !V8_ENABLE_STICKY_MARK_BITS_BOOL
     CheckPageFlag(value,
                   value,  // Used as scratch.
                   MemoryChunk::kPointersToHereAreInterestingMask, zero, &done,
@@ -1284,7 +1264,6 @@ void MacroAssembler::RecordWrite(Register object, Register slot_address,
                   value,  // Used as scratch.
                   MemoryChunk::kPointersFromHereAreInterestingMask, zero, &done,
                   Label::kFar);
-#endif  // !V8_ENABLE_STICKY_MARK_BITS_BOOL
   }
 
   if (slot.contains_direct_pointer()) {
@@ -1367,6 +1346,12 @@ void MacroAssembler::Abort(AbortReason reason) {
   }
 
   Move(rdx, Smi::FromInt(static_cast<int>(reason)));
+
+  if constexpr (V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) {
+    // 16-byte stack alignment: Abort can be reached from any stack state and
+    // control never returns here, so simply align rsp for the call.
+    andq(rsp, Immediate(-2 * kSystemPointerSize));
+  }
 
   {
     // We don't actually want to generate a pile of code for this, so just
@@ -3744,6 +3729,7 @@ void MacroAssembler::CallBuiltin(Builtin builtin) {
       Call(BuiltinEntry(builtin), RelocInfo::OFF_HEAP_TARGET);
       break;
     case BuiltinCallJumpMode::kPCRelative:
+      AssertSpAlignedForCall();
       near_call(static_cast<intptr_t>(builtin), RelocInfo::NEAR_BUILTIN_ENTRY);
       break;
     case BuiltinCallJumpMode::kIndirect:
@@ -3751,6 +3737,7 @@ void MacroAssembler::CallBuiltin(Builtin builtin) {
       break;
     case BuiltinCallJumpMode::kForMksnapshot: {
       Handle<Code> code = isolate()->builtins()->code_handle(builtin);
+      AssertSpAlignedForCall();
       call(code, RelocInfo::CODE_TARGET);
       break;
     }
@@ -4363,9 +4350,26 @@ void MacroAssembler::CanonicalizeNaN(const DoubleRegister dst,
 #ifdef V8_ENABLE_DEBUG_CODE
 
 void MacroAssembler::AssertSpAlignedForCall() {
-  if (V8_X64_16BYTE_STACK_ALIGNMENT_BOOL && v8_flags.debug_code) {
+  if (V8_X64_16BYTE_STACK_ALIGNMENT_BOOL && v8_flags.debug_code &&
+      !skip_sp_alignment_check_for_call_) {
     CheckStackAlignment();
   }
+}
+
+void MacroAssembler::AssertFpAligned() {
+  if (!V8_X64_16BYTE_STACK_ALIGNMENT_BOOL || !v8_flags.debug_code) return;
+  ASM_CODE_COMMENT(this);
+  // This is used in the frame setup helpers (EnterFrame, Prologue, ...), which
+  // otherwise preserve EFLAGS, so preserve them here too. pushfq moves rsp but
+  // not rbp, so the test below is not affected by it.
+  static_assert(kSystemPointerSize == 8);
+  Label ok;
+  pushfq();
+  testq(rbp, Immediate(2 * kSystemPointerSize - 1));
+  j(zero, &ok, Label::kNear);
+  int3();
+  bind(&ok);
+  popfq();
 }
 
 void MacroAssembler::AssertFPCRState() {
@@ -4693,18 +4697,25 @@ void MacroAssembler::InvokeFunctionCode(
     LoadRoot(rdx, RootIndex::kUndefinedValue);
   }
 
-  if (argument_adaption_mode == ArgumentAdaptionMode::kAdapt) {
-    Register expected_parameter_count = rbx;
-    LoadParameterCountFromJSDispatchTable(expected_parameter_count,
-                                          dispatch_handle);
-    InvokePrologue(expected_parameter_count, actual_parameter_count, type);
-  }
-
   // We call indirectly through the code field in the function to
   // allow recompilation to take effect without changing any of the
   // call sites.
   static_assert(kJavaScriptCallCodeStartRegister == rcx, "ABI mismatch");
-  LoadEntrypointFromJSDispatchTable(rcx, dispatch_handle);
+  if (argument_adaption_mode == ArgumentAdaptionMode::kAdapt) {
+    // InvokePrologue preserves rcx.
+    Register expected_parameter_count = rbx;
+    LoadEntrypointAndParameterCountFromJSDispatchTable(
+        rcx, expected_parameter_count, dispatch_handle);
+    InvokePrologue(expected_parameter_count, actual_parameter_count, type);
+    if (v8_flags.debug_code) {
+      Register reloaded_entrypoint = expected_parameter_count;
+      LoadEntrypointFromJSDispatchTable(reloaded_entrypoint, dispatch_handle);
+      cmpq(rcx, reloaded_entrypoint);
+      Check(equal, AbortReason::kWrongFunctionCodeStart);
+    }
+  } else {
+    LoadEntrypointFromJSDispatchTable(rcx, dispatch_handle);
+  }
   Label done;
   switch (type) {
     case InvokeType::kCall:
@@ -4760,6 +4771,8 @@ void MacroAssembler::StackOverflowCheck(
   j(less_equal, stack_overflow, stack_overflow_distance);
 }
 
+// Must preserve rcx (kJavaScriptCallCodeStartRegister): InvokeFunctionCode
+// loads the code entry point into it before calling this.
 void MacroAssembler::InvokePrologue(Register expected_parameter_count,
                                     Register actual_parameter_count,
                                     InvokeType type) {
@@ -4916,6 +4929,7 @@ void MacroAssembler::StubPrologue(StackFrame::Type type) {
   ASM_CODE_COMMENT(this);
   pushq(rbp);  // Caller's frame pointer.
   movq(rbp, rsp);
+  AssertFpAligned();
   Push(Immediate(StackFrame::TypeToMarker(type)));
 }
 
@@ -4923,6 +4937,7 @@ void MacroAssembler::Prologue() {
   ASM_CODE_COMMENT(this);
   pushq(rbp);  // Caller's frame pointer.
   movq(rbp, rsp);
+  AssertFpAligned();
   Push(kContextRegister);                 // Callee's context.
   Push(kJSFunctionRegister);              // Callee's JS function.
   Push(kJavaScriptCallArgCountRegister);  // Actual argument count.
@@ -4932,6 +4947,7 @@ void MacroAssembler::EnterFrame(StackFrame::Type type) {
   ASM_CODE_COMMENT(this);
   pushq(rbp);
   movq(rbp, rsp);
+  AssertFpAligned();
   if (!StackFrame::IsJavaScript(type)) {
     static_assert(CommonFrameConstants::kContextOrFrameTypeOffset ==
                   -kSystemPointerSize);
@@ -5021,6 +5037,7 @@ void MacroAssembler::EnterExitFrame(int extra_slots,
   DCHECK_EQ(0 * kSystemPointerSize, ExitFrameConstants::kCallerFPOffset);
   pushq(rbp);
   movq(rbp, rsp);
+  AssertFpAligned();
 
   Push(Immediate(StackFrame::TypeToMarker(frame_type)));
   DCHECK_EQ(-2 * kSystemPointerSize, ExitFrameConstants::kSPOffset);
@@ -5298,55 +5315,6 @@ void MacroAssembler::PreCheckSkippedWriteBarrier(Register object,
   bind(&not_ok);
 }
 
-void MacroAssembler::CheckMarkBit(Register object, Register scratch0,
-                                  Register scratch1, Condition cc,
-                                  Label* condition_met,
-                                  Label::Distance condition_met_distance) {
-  ASM_CODE_COMMENT(this);
-  DCHECK(cc == carry || cc == not_carry);
-  DCHECK(!AreAliased(object, scratch0, scratch1));
-
-  // Computing cell.
-  MemoryChunkHeaderFromObject(object, scratch0);
-#ifdef V8_ENABLE_SANDBOX
-  movl(scratch0, Operand(scratch0, MemoryChunk::MetadataIndexOffset()));
-  andl(scratch0,
-       Immediate(MemoryChunkConstants::kMetadataPointerTableSizeMask));
-  shll(scratch0, Immediate(kSystemPointerSizeLog2));
-  LoadAddress(scratch1,
-              ExternalReference::memory_chunk_metadata_table_address());
-  movq(scratch0, Operand(scratch1, scratch0, times_1, 0));
-#else   // !V8_ENABLE_SANDBOX
-  movq(scratch0, Operand(scratch0, MemoryChunk::MetadataOffset()));
-#endif  // !V8_ENABLE_SANDBOX
-  if (v8_flags.slow_debug_code) {
-    Push(object);
-    movq(scratch1, Operand(scratch0, BasePage::AreaStartOffset()));
-    MemoryChunkHeaderFromObject(scratch1, scratch1);
-    MemoryChunkHeaderFromObject(object, object);
-    cmpq(object, scratch1);
-    Check(equal, AbortReason::kMetadataAreaStartDoesNotMatch);
-    Pop(object);
-  }
-  addq(scratch0, Immediate(MutablePage::MarkingBitmapOffset()));
-
-  movq(scratch1, object);
-  andq(scratch1, Immediate(MemoryChunk::GetAlignmentMaskForAssembler()));
-  // It's important not to fold the next two shifts.
-  shrq(scratch1, Immediate(kTaggedSizeLog2 + MarkingBitmap::kBitsPerCellLog2));
-  shlq(scratch1, Immediate(kBitsPerByteLog2));
-  addq(scratch0, scratch1);
-
-  // Computing mask.
-  movq(scratch1, object);
-  andq(scratch1, Immediate(MemoryChunk::GetAlignmentMaskForAssembler()));
-  shrq(scratch1, Immediate(kTaggedSizeLog2));
-  andq(scratch1, Immediate(MarkingBitmap::kBitIndexMask));
-  btq(Operand(scratch0, 0), scratch1);
-
-  j(cc, condition_met, condition_met_distance);
-}
-
 void MacroAssembler::ComputeCodeStartAddress(Register dst) {
   Label current;
   bind(&current);
@@ -5529,8 +5497,9 @@ void CallApiFunctionAndReturn(MacroAssembler* masm, bool with_profiling,
 
   if (argc_operand == nullptr) {
     DCHECK_NE(slots_to_drop_on_return, 0);
-    // {slots_to_drop_on_return} is expected to account for argument padding.
-    __ Ret(slots_to_drop_on_return * kSystemPointerSize, scratch);
+    __ Ret(
+        AddArgumentPaddingSlots(slots_to_drop_on_return) * kSystemPointerSize,
+        scratch);
   } else {
     __ PopReturnAddressTo(scratch);
     // {argc_operand} was loaded into {argc_reg} above.

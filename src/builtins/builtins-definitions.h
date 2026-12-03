@@ -475,8 +475,8 @@ constexpr int kGearboxGenericBuiltinIdOffset = -2;
   /* Type conversions */                                                       \
   TFC(ToNumber, TypeConversion)                                                \
   TFC(ToBigInt, TypeConversion)                                                \
-  TFC(ToNumber_Baseline, TypeConversion_Baseline)                              \
-  TFC(ToNumeric_Baseline, TypeConversion_Baseline)                             \
+  TFC(ToNumber_Baseline, UnaryOp_WithEmbeddedFeedbackOffset)                   \
+  TFC(ToNumeric_Baseline, UnaryOp_WithEmbeddedFeedbackOffset)                  \
   TFC(PlainPrimitiveToNumber, TypeConversionNoContext)                         \
   TFC(ToNumberConvertBigInt, TypeConversion)                                   \
   TFC(ToBigIntConvertNumber, TypeConversion)                                   \
@@ -499,6 +499,7 @@ constexpr int kGearboxGenericBuiltinIdOffset = -2;
   TFH(KeyedStoreIC_Megamorphic, StoreWithVector)                               \
   TFH(DefineKeyedOwnIC_Megamorphic, StoreNoFeedback)                           \
   TFH(LoadGlobalIC_NoFeedback, LoadGlobalNoFeedback)                           \
+  TFH(LoadIC_FunctionName, LoadWithVector)                                     \
   TFH(LoadIC_FunctionPrototype, LoadWithVector)                                \
   TFH(LoadIC_StringLength, LoadWithVector)                                     \
   TFH(LoadIC_StringWrapperLength, LoadWithVector)                              \
@@ -2072,6 +2073,7 @@ constexpr int kGearboxGenericBuiltinIdOffset = -2;
   V(AsyncFunctionAwait)                              \
   V(AsyncGeneratorResolve)                           \
   V(AsyncGeneratorAwait)                             \
+  V(AsyncModuleEvaluate)                             \
   V(PromiseAll)                                      \
   V(PromiseAny)                                      \
   V(PromiseConstructor)                              \

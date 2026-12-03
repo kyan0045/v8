@@ -33,6 +33,7 @@
 #include "src/heap/spaces-inl.h"
 #include "src/heap/spaces.h"
 #include "src/heap/zapping.h"
+#include "src/objects/free-space-inl.h"
 
 namespace v8 {
 namespace internal {
@@ -133,8 +134,9 @@ bool SemiSpace::AllocateFreshPage() {
   memory_chunk_list_.PushBack(new_page);
   IncrementCommittedPhysicalMemory(new_page->CommittedPhysicalMemory());
   AccountCommitted(NormalPage::kPageSize);
-  heap()->CreateFillerObjectAt(new_page->area_start(),
-                               static_cast<int>(new_page->area_size()));
+  FreeSpace::InitializeFiller(
+      heap(), WritableFreeSpace::ForNonExecutableMemory(new_page->area_start(),
+                                                        new_page->area_size()));
   return true;
 }
 
@@ -298,7 +300,8 @@ void SemiSpace::VerifyPages() const {
   for (const NormalPage* page : *this) {
     const MemoryChunk* chunk = page->Chunk();
     CHECK_EQ(page->owner(), this);
-    CHECK(chunk->InNewSpace());
+    CHECK(chunk->InYoungGeneration());
+    CHECK(!page->is_large());
     CHECK_IMPLIES(is_from_space, chunk->IsFromPage());
     CHECK_IMPLIES(!is_from_space, chunk->IsToPage());
     CHECK(chunk->PointersToHereAreInteresting());
@@ -532,7 +535,8 @@ int SemiSpaceNewSpace::GetSpaceRemainingOnCurrentPageForTesting() {
 
 void SemiSpaceNewSpace::FillCurrentPageForTesting() {
   int remaining = GetSpaceRemainingOnCurrentPageForTesting();
-  heap()->CreateFillerObjectAt(allocation_top(), remaining);
+  FreeSpace::InitializeFiller(heap(), WritableFreeSpace::ForNonExecutableMemory(
+                                          allocation_top(), remaining));
   IncrementAllocationTop(to_space_.page_high());
 }
 
@@ -586,8 +590,9 @@ void SemiSpaceNewSpace::MakeAllPagesInFromSpaceIterable() {
 
   // Fix all pages in the "from" semispace.
   for (NormalPage* page : from_space()) {
-    heap()->CreateFillerObjectAt(page->area_start(),
-                                 static_cast<int>(page->area_size()));
+    FreeSpace::InitializeFiller(
+        heap(), WritableFreeSpace::ForNonExecutableMemory(page->area_start(),
+                                                          page->area_size()));
   }
 }
 
@@ -601,8 +606,9 @@ void SemiSpaceNewSpace::MakeUnusedPagesInToSpaceIterable() {
 
   // Fix the remaining unused pages in the "to" semispace.
   for (NormalPage* page = *(++it); page != nullptr; page = *(++it)) {
-    heap()->CreateFillerObjectAt(page->area_start(),
-                                 static_cast<int>(page->area_size()));
+    FreeSpace::InitializeFiller(
+        heap(), WritableFreeSpace::ForNonExecutableMemory(page->area_start(),
+                                                          page->area_size()));
   }
 }
 
@@ -738,7 +744,9 @@ std::optional<std::pair<Address, Address>> SemiSpaceNewSpace::Allocate(
     }
 
     int remaining_in_page = static_cast<int>(high - top);
-    heap()->CreateFillerObjectAt(top, remaining_in_page);
+    FreeSpace::InitializeFiller(
+        heap(),
+        WritableFreeSpace::ForNonExecutableMemory(top, remaining_in_page));
     SetAllocationTop(high);
 
     // We park unused allocation buffer space of allocations happening from the
@@ -772,7 +780,8 @@ std::optional<std::pair<Address, Address>> SemiSpaceNewSpace::Allocate(
 
 void SemiSpaceNewSpace::Free(Address start, Address end) {
   DCHECK_LE(start, end);
-  heap()->CreateFillerObjectAt(start, static_cast<int>(end - start));
+  FreeSpace::InitializeFiller(
+      heap(), WritableFreeSpace::ForNonExecutableMemory(start, end - start));
 
   if (end == allocation_top()) {
     DecrementAllocationTop(start);

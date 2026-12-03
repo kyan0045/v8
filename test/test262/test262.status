@@ -28,10 +28,6 @@
 [
 
 [ALWAYS, {
-  # tc39/test262 PR #4999: these tests have incorrect expectations.
-  # They assume super.prop = val on a deferred namespace doesn't trigger
-  # [[GetOwnProperty]], but OrdinarySetWithOwnDescriptor requires it.
-
   ###################### MISSING ES6 FEATURES #######################
 
   # https://code.google.com/p/v8/issues/detail?id=4248
@@ -178,9 +174,6 @@
   # b/434224293
   'intl402/DateTimeFormat/prototype/formatToParts/compare-to-temporal-lunisolar': [SKIP],
 
-  # https://crbug.com/494306044
-  'built-ins/Temporal/PlainMonthDay/from/iso-year-used-only-for-overflow': [FAIL],
-
   # End Temporal test expectations
 
   # https://github.com/tc39/test262/pull/3988
@@ -239,6 +232,12 @@
   'language/statements/class/elements/arrow-body-arguments-label': [FAIL],
   'language/statements/class/static-init-arguments-label': [FAIL],
 
+  # https://crbug.com/589420292
+  'built-ins/TypedArrayConstructors/internals/Set/immutable-buffer-key-is-canonical-non-strict': [FAIL],
+  'built-ins/TypedArrayConstructors/internals/Set/immutable-buffer-key-is-canonical-prototype-chain-non-strict': [FAIL],
+  'built-ins/TypedArrayConstructors/internals/Set/immutable-buffer-key-is-canonical-prototype-chain-strict': [FAIL],
+  'built-ins/TypedArrayConstructors/internals/Set/immutable-buffer-key-is-canonical-strict': [FAIL],
+
   ######################## NEEDS INVESTIGATION ###########################
 
   # https://bugs.chromium.org/p/v8/issues/detail?id=7833
@@ -252,9 +251,6 @@
 
   # https://tc39.es/ecma262/#sec-web-compat-blockdeclarationinstantiation
   'annexB/language/function-code/block-decl-nested-blocks-with-fun-decl': [FAIL],
-
-  # Non-simple assignment targets are runtime errors instead of syntax errors
-  # for web compat. https://crbug.com/358346
 
   # We replace U+202F (narrow-width space) with U+0020 (regular space).
   # https://crbug.com/1414292
@@ -556,10 +552,6 @@
 }],  # msan == True
 
 ##############################################################################
-['variant == jitless', {
-  # https://crbug.com/v8/7777
-}], # variant == jitless
-
 ['variant == no_wasm_traps', {
   '*': [SKIP],
 }],  # variant == no_wasm_traps
@@ -578,9 +570,6 @@
 ['variant == stress_snapshot', {
   '*': [SKIP],  # only relevant for mjsunit tests.
 }],
-
-
-
 
 ####
 # Roll-watcher patch
@@ -900,13 +889,6 @@
   'built-ins/Promise/allSettledKeyed/resolved-all-rejected': [SKIP],
   'built-ins/Promise/allSettledKeyed/resolves-empty-object': [SKIP],
   'built-ins/Promise/allSettledKeyed/symbol-keys': [SKIP],
-}],
-# End roll-watcher patch
-####
-
-####
-# Roll-watcher patch
-[ALWAYS, {
 }],
 # End roll-watcher patch
 ####

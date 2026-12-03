@@ -963,7 +963,7 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
         pc_offset = __ CallCFunction(func, num_gp_parameters, num_fp_parameters,
                                      set_isolate_data_slots, &return_location);
       }
-      RecordSafepoint(instr->reference_map(), pc_offset);
+      RecordSafepoint(instr, pc_offset);
 
       if (instr->HasCallDescriptorFlag(CallDescriptor::kHasExceptionHandler)) {
         handlers_.push_back({nullptr, pc_offset});
@@ -1078,37 +1078,37 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
           AddressingModeField::decode(instr->opcode());
       Register object = i.InputRegister(0);
       Register value = i.InputRegister(2);
-
+      Operand offset(0);
+      MemOperand store_operand(object, no_reg);
       if (addressing_mode == kMode_MRI) {
-        auto ool = zone()->New<OutOfLineRecordWrite>(
-            this, object, Operand(i.InputInt64(1)), value, mode,
-            DetermineStubCallMode());
-        __ StoreTaggedField(value, MemOperand(object, i.InputInt64(1)),
-                            &trap_pc);
-        RecordTrapInfoIfNeeded(zone(), this, opcode, instr, trap_pc);
-        if (mode > RecordWriteMode::kValueIsPointer) {
-          __ JumpIfSmi(value, ool->exit());
-        }
-        __ CheckPageFlag(object,
-                         MemoryChunk::kPointersFromHereAreInterestingMask, ne,
-                         ool->entry());
-        __ bind(ool->exit());
+        offset = Operand(i.InputInt64(1));
+        store_operand = MemOperand(object, i.InputInt64(1));
       } else {
         DCHECK_EQ(addressing_mode, kMode_MRR);
-        auto ool = zone()->New<OutOfLineRecordWrite>(
-            this, object, Operand(i.InputRegister(1)), value, mode,
-            DetermineStubCallMode());
-        __ StoreTaggedField(value, MemOperand(object, i.InputRegister(1)),
-                            &trap_pc);
-        RecordTrapInfoIfNeeded(zone(), this, opcode, instr, trap_pc);
-        if (mode > RecordWriteMode::kValueIsTrustedPointer) {
-          __ JumpIfSmi(value, ool->exit());
-        }
+        offset = Operand(i.InputRegister(1));
+        store_operand = MemOperand(object, i.InputRegister(1));
+      }
+
+      auto ool = zone()->New<OutOfLineRecordWrite>(
+          this, object, offset, value, mode, DetermineStubCallMode());
+      __ StoreTaggedField(value, store_operand, &trap_pc);
+      RecordTrapInfoIfNeeded(zone(), this, opcode, instr, trap_pc);
+      if (mode > RecordWriteMode::kValueIsTrustedPointer) {
+        __ JumpIfSmi(value, ool->exit());
+      }
+      if (mode == RecordWriteMode::kValueIsMap) {
+        // Maps are never allocated in the young generation, so storing a map
+        // never requires the generational barrier. The barrier is thus only
+        // needed while marking. Checking the marking flag instead of the page
+        // flags of the host object avoids jumping to the out-of-line code for
+        // each map store into an old object.
+        __ JumpIfMarking(ool->entry());
+      } else {
         __ CheckPageFlag(object,
                          MemoryChunk::kPointersFromHereAreInterestingMask, ne,
                          ool->entry());
-        __ bind(ool->exit());
       }
+      __ bind(ool->exit());
       break;
     }
     case kArchStoreSkippedWriteBarrier: {
@@ -1660,7 +1660,7 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
       }
       break;
     }
-    case kLoong64Mov:
+    case kLoong64Mov64:
       // TODO(LOONG_dev): Should we combine mov/li, or use separate instr?
       //    - Also see x64 ASSEMBLE_BINOP & RegisterOrOperandType
       if (HasRegisterInput(instr, 0)) {
@@ -1669,7 +1669,13 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
         __ li(i.OutputRegister(), i.InputOperand(0));
       }
       break;
-
+    case kLoong64Mov32:
+      if (instr->InputAt(0)->IsRegister()) {
+        __ slli_w(i.OutputRegister(), i.InputRegister(0), 0);
+      } else {
+        __ Ld_w(i.OutputRegister(), i.ToMemOperand(instr->InputAt(0)));
+      }
+      break;
     case kLoong64Float32Cmp: {
       FPURegister left = i.InputOrZeroSingleRegister(0);
       FPURegister right = i.InputOrZeroSingleRegister(1);
@@ -2079,8 +2085,15 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
       RecordTrapInfoIfNeeded(zone(), this, opcode, instr, trap_pc);
       break;
     case kLoong64LoadDecompressTagged:
-      __ DecompressTagged(i.OutputRegister(), i.MemoryOperand(), &trap_pc);
-      RecordTrapInfoIfNeeded(zone(), this, opcode, instr, trap_pc);
+      if (AddressingModeField::decode(instr->opcode()) != kMode_None) {
+        __ DecompressTagged(i.OutputRegister(), i.MemoryOperand(), &trap_pc);
+        RecordTrapInfoIfNeeded(zone(), this, opcode, instr, trap_pc);
+      } else if (instr->InputAt(0)->IsRegister()) {
+        __ DecompressTagged(i.OutputRegister(), i.InputRegister(0));
+      } else {
+        __ DecompressTagged(i.OutputRegister(),
+                            i.ToMemOperand(instr->InputAt(0)));
+      }
       break;
     case kLoong64LoadDecompressProtected:
       __ DecompressProtected(i.OutputRegister(), i.MemoryOperand(), &trap_pc);
@@ -2219,10 +2232,7 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
           __ Vld(i.OutputSimd128Register(), MemOperand(fp, offset));
         }
       } else {
-        LocationOperand* op = LocationOperand::cast(instr->OutputAt(0));
-        if (op->representation() == MachineRepresentation::kWord32 ||
-            op->representation() == MachineRepresentation::kCompressed ||
-            op->representation() == MachineRepresentation::kCompressedPointer) {
+        if (Is32BitOperand(instr->OutputAt(0))) {
           // Like AssembleMove, use a sign-extending load for 32-bit slots so
           // that the register keeps the loong64 sign-extension invariant.
           __ Ld_w(i.OutputRegister(0), MemOperand(fp, offset));
@@ -5570,14 +5580,6 @@ void CodeGenerator::SetPendingMove(MoveOperands* move) {
 }
 
 namespace {
-
-bool Is32BitOperand(InstructionOperand* operand) {
-  DCHECK(operand->IsStackSlot() || operand->IsRegister());
-  MachineRepresentation mr = LocationOperand::cast(operand)->representation();
-  return mr == MachineRepresentation::kWord32 ||
-         mr == MachineRepresentation::kCompressed ||
-         mr == MachineRepresentation::kCompressedPointer;
-}
 
 // When we need only 32 bits, move only 32 bits, otherwise the destination
 // register' upper 32 bits may contain dirty data.

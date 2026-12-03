@@ -4,8 +4,12 @@
 
 #include "src/wasm/turboshaft-graph-interface.h"
 
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <optional>
 #include <type_traits>
+#include <utility>
 
 #include "absl/container/btree_map.h"
 #include "include/v8-fast-api-calls.h"
@@ -689,8 +693,7 @@ class TurboshaftGraphBuildingInterface
                   BrTableAnalysis<ValidationTag>::kMaxComparesPerTarget <= 2);
               UNREACHABLE();
             case 1:
-              return __ Word32Equal(key.get<Word32>(),
-                                    __ Word32Constant(cases[0]));
+              return __ Word32Equal(key.get<Word32>(), cases[0]);
             case 2: {
               return __ Word32BitwiseOr(
                   __ Word32Equal(key.get<Word32>(), cases[0]),
@@ -724,8 +727,7 @@ class TurboshaftGraphBuildingInterface
             table_analysis.default_target()) {
           OpIndex lower =
               __ Word32Equal(__ Int32LessThan(key.get<Word32>(), 0), 0);
-          OpIndex upper = __ Int32LessThan(key.get<Word32>(),
-                                           __ Word32Constant(imm.table_count));
+          OpIndex upper = __ Int32LessThan(key.get<Word32>(), imm.table_count);
           OpIndex cond = __ Word32BitwiseAnd(lower, upper);
           insert_cond_branch(cond, table_analysis.primary_target());
         }
@@ -735,9 +737,10 @@ class TurboshaftGraphBuildingInterface
       }
     }
     compiler::turboshaft::SwitchOp::Case* cases =
-        __ output_graph().graph_zone()
-            -> AllocateArray<compiler::turboshaft::SwitchOp::Case>(
-                             imm.table_count);
+        __ output_graph()
+            .graph_zone()
+            ->AllocateArray<compiler::turboshaft::SwitchOp::Case>(
+                imm.table_count);
     BranchTableIterator<ValidationTag> new_block_iterator(decoder, imm);
     SmallZoneVector<TSBlock*, 16> intermediate_blocks(decoder->zone_);
     TSBlock* default_case = nullptr;
@@ -834,7 +837,7 @@ class TurboshaftGraphBuildingInterface
             if (!pending_phi) break;
             OpIndex replaced = __ output_graph().Index(op);
             __ output_graph().Replace<compiler::turboshaft::PhiOp>(
-                replaced, base::VectorOf({pending_phi -> first()}),
+                replaced, base::VectorOf({pending_phi->first()}),
                 pending_phi->rep);
           }
         } else {
@@ -845,7 +848,7 @@ class TurboshaftGraphBuildingInterface
                                    block->br_merge());
           __ Goto(block->false_or_loop_or_catch_block);
           auto operations = __ output_graph().operations(
-              *block -> false_or_loop_or_catch_block);
+              *block->false_or_loop_or_catch_block);
           auto to = operations.begin();
           // The VariableReducer can introduce loop phis as well which are at
           // the beginning of the block. We need to skip them.
@@ -870,7 +873,7 @@ class TurboshaftGraphBuildingInterface
             __ output_graph().Replace<compiler::turboshaft::PhiOp>(
                 replaced,
                 base::VectorOf<OpIndex>(
-                    {pending_phi.first(), (*block -> br_merge())[i].op}),
+                    {pending_phi.first(), (*block->br_merge())[i].op}),
                 pending_phi.rep);
           }
         }
@@ -964,10 +967,10 @@ class TurboshaftGraphBuildingInterface
       MachineSignature sig(0, 1, reps);
       switch (opcode) {
         case kExprI64Add128:
-          CallC(&sig, ExternalReference::wasm_int128_add(), stack_slot);
+          __ CallC(&sig, ExternalReference::wasm_int128_add(), stack_slot);
           break;
         case kExprI64Sub128:
-          CallC(&sig, ExternalReference::wasm_int128_sub(), stack_slot);
+          __ CallC(&sig, ExternalReference::wasm_int128_sub(), stack_slot);
           break;
         default:
           UNREACHABLE();
@@ -1079,7 +1082,8 @@ class TurboshaftGraphBuildingInterface
                            Value* result) {
     __ TrapIfNot(__ IsNull(obj.get<Object>(), obj.type),
                  TrapId::kTrapIllegalCast);
-    Forward(decoder, obj, result);
+    result->op = __ AnnotateWasmType(
+        obj.get<Object>(), ToNullSentinel({obj.type, decoder->module_}));
   }
 
   void AssertNotNullTypecheck(FullDecoder* decoder, const Value& obj,
@@ -1641,16 +1645,15 @@ class TurboshaftGraphBuildingInterface
     } else {
       Label<Word64> done(&asm_);
 
-      IF (LIKELY(__ Uint64LessThanOrEqual(
-              value.get<Word64>(),
-              __ Word64Constant(static_cast<int64_t>(kMaxInt))))) {
+      IF (LIKELY(__ Uint64LessThanOrEqual(value.get<Word64>(),
+                                          uint64_t{kMaxInt}))) {
         GOTO(done,
              __ ChangeInt32ToInt64(CallBuiltinThroughJumptable<
                                    BuiltinCallDescriptor::WasmMemoryGrow>(
                  decoder, {__ Word32Constant(imm.index),
                            __ TruncateWord64ToWord32(value.get<Word64>())})));
       } ELSE {
-        GOTO(done, __ Word64Constant(int64_t{-1}));
+        GOTO(done, -1);
       }
 
       BIND(done, result_64);
@@ -1690,8 +1693,7 @@ class TurboshaftGraphBuildingInterface
                              V<String> search, V<Word32> start) {
     // Clamp the start index.
     Label<Word32> clamped_start_label(&asm_);
-    GOTO_IF(__ Int32LessThan(start, 0), clamped_start_label,
-            __ Word32Constant(0));
+    GOTO_IF(__ Int32LessThan(start, 0), clamped_start_label, 0);
     V<Word32> length = __ template LoadField<Word32>(
         string, compiler::AccessBuilder::ForStringLength());
     GOTO_IF(__ Int32LessThan(start, length), clamped_start_label, start);
@@ -2145,12 +2147,6 @@ class TurboshaftGraphBuildingInterface
 
     inputs[param_count] = options_object;
 
-    const CallDescriptor* call_descriptor =
-        compiler::Linkage::GetSimplifiedCDescriptor(__ graph_zone(),
-                                                    builder.Get());
-    const TSCallDescriptor* ts_call_descriptor = TSCallDescriptor::Create(
-        call_descriptor, compiler::CanThrow{false},
-        compiler::LazyDeoptOnThrow{false}, __ graph_zone());
     OpIndex target_address = __ ExternalConstant(ExternalReference::Create(
         env_->fast_api_data[func_index].target.load(std::memory_order_relaxed),
         ExternalReference::FAST_C_CALL));
@@ -2162,8 +2158,8 @@ class TurboshaftGraphBuildingInterface
              StoreOp::Kind::RawAligned(), MemoryRepresentation::UintPtr(),
              compiler::kNoWriteBarrier);
     auto [old_sp, old_limit] = BuildSwitchToTheCentralStackIfNeeded();
-    OpIndex ret_val = __ Call(target_address, OpIndex::Invalid(),
-                              base::VectorOf(inputs), ts_call_descriptor);
+    OpIndex ret_val =
+        __ CallC(builder.Get(), target_address, base::VectorOf(inputs));
     BuildSwitchBackFromCentralStack(old_sp, old_limit);
 
 #if DEBUG
@@ -2186,8 +2182,7 @@ class TurboshaftGraphBuildingInterface
 
     if (callback_sig->return_count() > 0) {
       if (callback_sig->GetReturn() == MachineType::Bool()) {
-        ret_val = __ WordBitwiseAnd(ret_val, __ Word32Constant(0xff),
-                                    WordRepresentation::Word32());
+        ret_val = __ Word32BitwiseAnd(ret_val, 0xff);
       } else if (callback_sig->GetReturn() == MachineType::Int64()) {
         if (sig->GetReturn() == kWasmF64) {
           ret_val = __ ChangeInt64ToFloat64(ret_val);
@@ -2833,14 +2828,7 @@ class TurboshaftGraphBuildingInterface
         // Block for merging results after the inlined code.
         TSBlock* merge = __ NewBlock();
 
-        // Creating the frame state here allows us to share the frame state
-        // between a deopt due to wrong instance and deopt due to wrong target.
-        V<EagerFrameState> frame_state =
-            deopts_enabled() ? CreateFrameState(decoder, imm.sig, &index, args)
-                             : OpIndex::Invalid();
-        // CreateFrameState may have disabled deopts.
         bool use_deopt_slowpath = deopts_enabled();
-        DCHECK_IMPLIES(use_deopt_slowpath, frame_state.valid());
         if (use_deopt_slowpath && GetHasNonInlinableTargets(decoder)) {
           if (v8_flags.trace_wasm_inlining) {
             PrintF(
@@ -2852,19 +2840,53 @@ class TurboshaftGraphBuildingInterface
           }
           use_deopt_slowpath = false;
         }
+        if (use_deopt_slowpath) {
+          // Do not use the deopt slowpath if we decided to not inline (at
+          // least) one call target. Otherwise, this could lead to a deopt loop.
+          for (InliningTree* tree : feedback_cases) {
+            if (!tree || !tree->is_inlined() ||
+                !InlineTargetIsTypeCompatible(
+                    decoder->module_, imm.sig,
+                    decoder->module_->functions[tree->function_index()].sig)) {
+              if (v8_flags.trace_wasm_inlining) {
+                PrintF(
+                    "[function %d%s: Not emitting deopt slow-path for "
+                    "call_indirect #%d as not all feedback targets are "
+                    "inlined]\n",
+                    func_index_, mode_ == kRegular ? "" : " (inlined)",
+                    feedback_slot_);
+              }
+              use_deopt_slowpath = false;
+              break;
+            }
+          }
+        }
+        // Creating the frame state here allows us to share the frame state
+        // between a deopt due to wrong instance and deopt due to wrong target.
+        V<EagerFrameState> frame_state;
+        if (use_deopt_slowpath) {
+          frame_state = CreateFrameState(decoder, imm.sig, &index, args);
+          use_deopt_slowpath = frame_state.valid();
+        }
 
         // Wasm functions are semantically closures over the instance, but
         // when we inline a target in the following, we implicitly assume the
         // inlinee instance is the same as the caller's instance.
-        // Directly jump to the non-inlined slowpath if that's violated.
+        // Directly deopt or jump to the non-inlined slowpath if that's
+        // violated.
         // Note that for `call_ref` this isn't necessary, because the funcref
         // equality check already captures both code and instance equality.
-        constexpr BranchHint kUnlikelyCrossInstanceCall = BranchHint::kTrue;
         // Note that the `implicit_arg` can never be a `WasmImportData`,
         // since we don't inline imported functions right now.
-        __ Branch({__ TaggedEqual(implicit_arg, instance),
-                   kUnlikelyCrossInstanceCall},
-                  case_blocks[0], no_inline_block);
+        if (use_deopt_slowpath) {
+          DeoptIfNot(__ TaggedEqual(implicit_arg, instance), frame_state);
+          __ Goto(case_blocks[0]);
+        } else {
+          constexpr BranchHint kUnlikelyCrossInstanceCall = BranchHint::kTrue;
+          __ Branch({__ TaggedEqual(implicit_arg, instance),
+                     kUnlikelyCrossInstanceCall},
+                    case_blocks[0], no_inline_block);
+        }
 
         for (size_t i = 0; i < feedback_cases.size(); i++) {
           __ Bind(case_blocks[i]);
@@ -2872,10 +2894,7 @@ class TurboshaftGraphBuildingInterface
           if (!tree || !tree->is_inlined()) {
             // Fall through to the next case.
             __ Goto(case_blocks[i + 1]);
-            // Do not use the deopt slowpath if we decided to not inline (at
-            // least) one call target.
-            // Otherwise, this could lead to a deopt loop.
-            use_deopt_slowpath = false;
+            DCHECK(!use_deopt_slowpath);
             continue;
           }
           uint32_t inlined_index = tree->function_index();
@@ -2902,10 +2921,7 @@ class TurboshaftGraphBuildingInterface
                       : "");
             }
             __ Goto(case_blocks[i + 1]);
-            // Do not use the deopt slowpath if we decided to not inline (at
-            // least) one call target.
-            // Otherwise, this could lead to a deopt loop.
-            use_deopt_slowpath = false;
+            DCHECK(!use_deopt_slowpath);
             continue;
           }
 
@@ -2914,8 +2930,7 @@ class TurboshaftGraphBuildingInterface
 
           bool is_last_feedback_case = (i == feedback_cases.size() - 1);
           if (use_deopt_slowpath && is_last_feedback_case) {
-            DeoptIfNot(decoder, __ Word32Equal(target, inlined_target),
-                       frame_state);
+            DeoptIfNot(__ Word32Equal(target, inlined_target), frame_state);
           } else {
             TSBlock* inline_block = __ NewBlock();
             BranchHint hint =
@@ -2950,12 +2965,8 @@ class TurboshaftGraphBuildingInterface
           }
         }
 
-        __ Bind(no_inline_block);
-        if (use_deopt_slowpath) {
-          // We need this unconditional deopt only for the "instance check",
-          // as the last "target check" already uses a `DeoptIfNot` node.
-          Deopt(decoder, frame_state);
-        } else {
+        if (!use_deopt_slowpath) {
+          __ Bind(no_inline_block);
           auto [call_target, call_implicit_arg] =
               BuildIndirectCallTargetAndImplicitArg(decoder, index_wordptr,
                                                     imm);
@@ -3201,7 +3212,6 @@ class TurboshaftGraphBuildingInterface
               CreateFrameState(decoder, sig, &func_ref, args);
           if (frame_state.valid()) {
             DeoptIfNot(
-                decoder,
                 __ TaggedEqual(func_ref.get<MaybeObject>(), inlined_func_ref),
                 frame_state);
           } else {
@@ -3360,17 +3370,19 @@ class TurboshaftGraphBuildingInterface
 
   void BrOnNull(FullDecoder* decoder, const Value& ref_object, uint32_t depth,
                 bool pass_null_along_branch, Value* result_on_fallthrough) {
-    result_on_fallthrough->op = ref_object.op;
     IF (UNLIKELY(__ IsNull(ref_object.get<Object>(), ref_object.type))) {
       int drop_values = pass_null_along_branch ? 0 : 1;
       BrOrRet(decoder, depth, drop_values);
     }
+    result_on_fallthrough->op = __ AnnotateWasmType(
+        ref_object.get<Object>(), ref_object.type.AsNonNull());
   }
 
   void BrOnNonNull(FullDecoder* decoder, const Value& ref_object, Value* result,
                    uint32_t depth, bool /* drop_null_on_fallthrough */) {
-    result->op = ref_object.op;
     IF_NOT (UNLIKELY(__ IsNull(ref_object.get<Object>(), ref_object.type))) {
+      result->op = __ AnnotateWasmType(ref_object.get<Object>(),
+                                       ref_object.type.AsNonNull());
       BrOrRet(decoder, depth);
     }
   }
@@ -4114,9 +4126,7 @@ class TurboshaftGraphBuildingInterface
                 offsetof(WasmContinuationObject, stack_obj_));
     V<WordPtr> stack = __ LoadExternalPointerFromObject(
         stack_obj, offsetof(WasmStackObject, stack_), kWasmStackMemoryTag);
-    __ TrapIf(__ Equal(stack, __ WordPtrConstant(0),
-                       RegisterRepresentation::WordPtr()),
-              TrapId::kTrapResume);
+    __ TrapIf(__ WordPtrEqual(stack, 0), TrapId::kTrapResume);
     // 2. Validity check: only the continuation that was created when this stack
     // was suspended for the last time can be used to resume it.
     V<WasmContinuationObject> stack_cont =
@@ -4159,26 +4169,9 @@ class TurboshaftGraphBuildingInterface
     uint32_t delta = static_cast<uint32_t>(input_sig->parameters().size() -
                                            output_sig->parameters().size());
 
-    // Allocate and initialize the new continuation.
-    compiler::turboshaft::Uninitialized<WasmContinuationObject>
-        uninitialized_cont = __ template Allocate<WasmContinuationObject>(
-            __ WordPtrConstant(WasmContinuationObject::kSize),
-            AllocationType::kYoung, AllocationAlignment::kTaggedAligned);
-    V<WasmStackObject> stack_obj =
-        __ Load(input_cont.op, LoadOp::Kind::TaggedBase(),
-                MemoryRepresentation::TaggedPointer(),
-                offsetof(WasmContinuationObject, stack_obj_));
-    V<Map> map = __ RootConstant<RootIndex::kWasmContinuationObjectMap>();
-    __ InitializeField(uninitialized_cont,
-                       AccessBuilder::ForMap(compiler::kNoWriteBarrier), map);
-    compiler::FieldAccess access = {
-        compiler::kTaggedBase,    offsetof(WasmContinuationObject, stack_obj_),
-        Handle<Name>(),           compiler::OptionalMapRef(),
-        compiler::Type::Object(), MachineType::TaggedPointer(),
-        kNoWriteBarrier,          "StackObj"};
-    __ InitializeField(uninitialized_cont, access, stack_obj);
-    V<WasmContinuationObject> cont =
-        __ FinishInitialization(std::move(uninitialized_cont));
+    // Allocate and initialize the new continuation from the validated
+    // out-of-sandbox StackMemory* (avoiding an in-sandbox double-fetch).
+    V<WasmContinuationObject> cont = AllocateContinuationObject(stack);
 
     // Update the StackMemory state and store the bound arguments.
     auto sig = FixedSizeSignature<MachineType>::Params(
@@ -4186,9 +4179,9 @@ class TurboshaftGraphBuildingInterface
         MachineType::Int32(), MachineType::Uint32());
     CanonicalTypeIndex new_csig_index = decoder->module_->canonical_type_id(
         new_imm.cont_type->contfun_typeindex());
-    CallC(&sig, ExternalReference::wasm_cont_bind(),
-          {cont, stack, __ Word32Constant(delta),
-           __ RelocatableWasmCanonicalSignatureId(new_csig_index.index)});
+    __ CallC(&sig, ExternalReference::wasm_cont_bind(),
+             {cont, stack, __ Word32Constant(delta),
+              __ RelocatableWasmCanonicalSignatureId(new_csig_index.index)});
     IterateWasmFXArgBuffer(
         input_sig->parameters(), [&](size_t index, int offset) {
           if (index < delta) {
@@ -4218,17 +4211,18 @@ class TurboshaftGraphBuildingInterface
     // perform the write from an external C call.
     auto csig = FixedSizeSignature<MachineType>::Params(MachineType::Pointer(),
                                                         MachineType::Pointer());
-    CallC(&csig, ExternalReference::wasmfx_set_wasm_code(),
-          {active_stack, wasm_code});
+    __ CallC(&csig, ExternalReference::wasmfx_set_wasm_code(),
+             {active_stack, wasm_code});
 #else
     __ StoreOffHeap(active_stack, wasm_code, MemoryRepresentation::UintPtr(),
                     wasm::StackMemory::wasm_code_offset());
 #endif
 
     base::Vector<compiler::turboshaft::EffectHandler> asm_handlers =
-        __ output_graph().graph_zone()
-            -> AllocateVector<compiler::turboshaft::EffectHandler>(
-                             handlers.size());
+        __ output_graph()
+            .graph_zone()
+            ->AllocateVector<compiler::turboshaft::EffectHandler>(
+                handlers.size());
     for (size_t i = 0; i < handlers.size(); ++i) {
       DCHECK_LT(handlers[i].tag.index, decoder->module_->tags.size());
       asm_handlers[i].tag_and_kind.encode(
@@ -4308,19 +4302,23 @@ class TurboshaftGraphBuildingInterface
     // handler block. It works the same way but generates the continuation
     // object instead of the exception.
     V<Object> cont = __ CatchBlockBegin();
-    V<WordPtr> arg_buffer = __ WasmFXArgBuffer();
 
     // Unpack tag params.
     const FunctionSig* sig = handler.tag.tag->sig;
-    IterateWasmFXArgBuffer(sig->parameters(), [&](size_t index, int offset) {
-      DCHECK(IsSubtypeOf(sig->GetParam(index), tag_params[index].type,
-                         decoder->module_));
-      OpIndex loaded =
-          __ LoadOffHeap(arg_buffer, offset,
-                         MemoryRepresentationOffHeap(sig->GetParam(index)));
-      tag_params[index].op =
-          AnnotateResultIfReference(loaded, tag_params[index].type);
-    });
+    if (sig->parameter_count() > 0) {
+      V<WordPtr> arg_buffer =
+          __ Load(__ IsolateField(IsolateFieldId::kWasmFXArgBuffer),
+                  LoadOp::Kind::RawAligned(), MemoryRepresentation::UintPtr());
+      IterateWasmFXArgBuffer(sig->parameters(), [&](size_t index, int offset) {
+        DCHECK(IsSubtypeOf(sig->GetParam(index), tag_params[index].type,
+                           decoder->module_));
+        OpIndex loaded =
+            __ LoadOffHeap(arg_buffer, offset,
+                           MemoryRepresentationOffHeap(sig->GetParam(index)));
+        tag_params[index].op =
+            AnnotateResultIfReference(loaded, tag_params[index].type);
+      });
+    }
 
     cont_val->op = __ AnnotateWasmType(cont, cont_val->type);
     DCHECK_EQ(kOnSuspend, handler.kind);
@@ -4398,7 +4396,7 @@ class TurboshaftGraphBuildingInterface
         decoder->module_->signature(con_imm.cont_type->contfun_typeindex());
     DCHECK_GT(sig->parameters().size(), 0);
 
-    V<WasmContinuationObject> cont = AllocateContinuation(decoder);
+    V<WasmContinuationObject> cont = AllocateContinuation();
 
     V<WordPtr> arg_buffer = __ Load(stack, LoadOp::Kind::RawAligned(),
                                     MemoryRepresentation::UintPtr(),
@@ -4417,13 +4415,6 @@ class TurboshaftGraphBuildingInterface
       }
     });
 
-    V<TrustedFixedArray> instance_tags =
-        LOAD_IMMUTABLE_PROTECTED_INSTANCE_FIELD(
-            instance_cache_.trusted_instance_data(), TagsTable,
-            TrustedFixedArray);
-    auto wanted_tag = V<WasmExceptionTag>::Cast(
-        __ LoadTrustedFixedArrayElement(instance_tags, tag_imm.index));
-
     const ContType* return_cont_type =
         decoder->module_->cont_type(sig->parameters().back().ref_index());
     const FunctionSig* return_sig =
@@ -4439,7 +4430,7 @@ class TurboshaftGraphBuildingInterface
 
     CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmFXSwitch>(
         decoder, native_context,
-        {wanted_tag, cont, stack, result_buffer,
+        {__ WordPtrConstant(tag_imm.index), cont, stack, result_buffer,
          __ RelocatableWasmCanonicalSignatureId(return_csig_index.index)},
         CheckForException::kCatchInThisFrame);
     // Keep the continuation object alive to ensure that the external stack
@@ -4463,22 +4454,50 @@ class TurboshaftGraphBuildingInterface
     return MemoryRepresentation::FromMachineType(type.machine_type());
   }
 
-  V<WasmContinuationObject> AllocateContinuation(FullDecoder* decoder) {
+  V<WasmContinuationObject> AllocateContinuationObject(
+      OptionalV<WordPtr> stack = {}) {
+    AllocationType allocation_type = v8_flags.single_generation
+                                         ? AllocationType::kOld
+                                         : AllocationType::kYoung;
     compiler::turboshaft::Uninitialized<WasmContinuationObject>
         uninitialized_cont = __ template Allocate<WasmContinuationObject>(
-            __ WordPtrConstant(WasmContinuationObject::kSize),
-            AllocationType::kYoung, AllocationAlignment::kTaggedAligned);
+            WasmContinuationObject::kSize, allocation_type,
+            AllocationAlignment::kTaggedAligned);
     V<Map> map = __ RootConstant<RootIndex::kWasmContinuationObjectMap>();
     __ InitializeField(uninitialized_cont,
                        AccessBuilder::ForMap(compiler::kNoWriteBarrier), map);
-    // The {stack_obj_} field is initialized properly in the
-    // {suspend_wasmfx_stack} or {switch_wasmfx_stack} C call.
-    __ InitializeField(uninitialized_cont,
-                       AccessBuilder::ForJSObjectOffset(
-                           offsetof(WasmContinuationObject, stack_obj_),
-                           compiler::kNoWriteBarrier),
-                       __ RootConstant(RootIndex::kUndefinedValue));
+    // Load {stack_obj_} from the trusted StackMemory* after {Allocate}, so no
+    // Tagged reference is held live across a slow-path allocation GC (which
+    // updates {StackMemory::stack_obj_} in place) while still allowing
+    // MemoryOptimizationReducer to fold away the young-allocation barrier.
+    V<WordPtr> resolved_stack =
+        stack.has_value()
+            ? stack.value()
+            : __ Load(__ IsolateField(IsolateFieldId::kActiveStack),
+                      LoadOp::Kind::RawAligned(),
+                      MemoryRepresentation::UintPtr());
+    V<WasmStackObject> stack_obj =
+        __ Load(resolved_stack, LoadOp::Kind::RawAligned(),
+                MemoryRepresentation::UncompressedTaggedPointer(),
+                StackMemory::stack_obj_offset());
+    compiler::FieldAccess access = {
+        compiler::kTaggedBase,
+        offsetof(WasmContinuationObject, stack_obj_),
+        Handle<Name>(),
+        compiler::OptionalMapRef(),
+        compiler::Type::OtherInternal(),
+        MachineType::TaggedPointer(),
+        compiler::kPointerWriteBarrier,
+        "StackObj"};
+    __ InitializeField(uninitialized_cont, access, stack_obj);
     return __ FinishInitialization(std::move(uninitialized_cont));
+  }
+
+  // Allocates a continuation object for the currently active stack, which is
+  // about to be suspended (by {suspend} or {switch}). Every off-central
+  // StackMemory has a non-null {stack_obj_} when --wasm-wasmfx is enabled.
+  V<WasmContinuationObject> AllocateContinuation() {
+    return AllocateContinuationObject();
   }
 
   void Suspend(FullDecoder* decoder, const TagIndexImmediate& imm,
@@ -4495,13 +4514,7 @@ class TurboshaftGraphBuildingInterface
     // Reserve a stack buffer, move the tag params there and pass it to the
     // target stack.
     const FunctionSig* sig = imm.tag->sig;
-    V<TrustedFixedArray> instance_tags =
-        LOAD_IMMUTABLE_PROTECTED_INSTANCE_FIELD(
-            instance_cache_.trusted_instance_data(), TagsTable,
-            TrustedFixedArray);
-    auto wanted_tag = V<WasmExceptionTag>::Cast(
-        __ LoadTrustedFixedArrayElement(instance_tags, imm.index));
-    V<WasmContinuationObject> cont = AllocateContinuation(decoder);
+    V<WasmContinuationObject> cont = AllocateContinuation();
 
     auto [arg_size, arg_alignment] =
         GetBufferSizeAndAlignmentFor(sig->parameters());
@@ -4511,10 +4524,6 @@ class TurboshaftGraphBuildingInterface
         __ StackSlot(std::max(arg_size, return_size),
                      std::max(arg_alignment, return_alignment));
 
-    ModuleTypeIndex sig_index = decoder->module_->tags[imm.index].sig_index;
-    CanonicalTypeIndex csig_index =
-        decoder->module_->canonical_type_id(sig_index);
-
     IterateWasmFXArgBuffer(sig->parameters(), [&](size_t index, int offset) {
       DCHECK(IsSubtypeOf(args[index].type, sig->GetParam(index),
                          decoder->module_));
@@ -4523,8 +4532,7 @@ class TurboshaftGraphBuildingInterface
     });
     CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmFXSuspend>(
         decoder, native_context,
-        {wanted_tag, cont, arg_buffer,
-         __ RelocatableWasmCanonicalSignatureId(csig_index.index)},
+        {__ WordPtrConstant(imm.index), cont, arg_buffer},
         CheckForException::kCatchInThisFrame);
 
     // Unpack tag returns.
@@ -4552,8 +4560,8 @@ class TurboshaftGraphBuildingInterface
 
     auto sig = FixedSizeSignature<MachineType>::Returns(MachineType::Int32())
                    .Params(MachineType::Pointer(), MachineType::Uint32());
-    result->op = CallC(&sig, ExternalReference::wasm_atomic_notify(),
-                       {addr, num_waiters_to_wake});
+    result->op = __ CallC(&sig, ExternalReference::wasm_atomic_notify(),
+                          {addr, num_waiters_to_wake});
   }
 
   void AtomicWait(FullDecoder* decoder, WasmOpcode opcode,
@@ -4826,7 +4834,7 @@ class TurboshaftGraphBuildingInterface
                            MachineType::UintPtr(), MachineType::Uint32(),
                            MachineType::Uint32(), MachineType::Uint32());
     // TODO(14616): Fix sharedness.
-    V<Word32> result = CallC(
+    V<Word32> result = __ CallC<Word32>(
         &sig, ExternalReference::wasm_memory_init(),
         {__ BitcastHeapObjectToWordPtr(instance_cache_.trusted_instance_data()),
          __ Word32Constant(imm.memory.index), dst_uintptr, src.op,
@@ -4865,69 +4873,33 @@ class TurboshaftGraphBuildingInterface
 
   void InlineMemCopy(const WasmMemory* dst_memory, const WasmMemory* src_memory,
                      V<WordPtr> dst_offset, V<WordPtr> src_offset,
-                     V<WordPtr> size_op, int32_t bytes_to_copy) {
+                     V<WordPtr> size_op, int32_t size) {
     MemCopyBoundsCheck(dst_memory, src_memory, dst_offset, src_offset, size_op);
-    // We've performed the bounds check above.
-    constexpr auto strategy = compiler::BoundsCheckResult::kDynamicallyChecked;
+    if (size == 0) return;
 
-    // Calculate the effective addresses of src and dst.
-    V<WordPtr> src_mem_start = MemStart(src_memory->index);
-    V<WordPtr> dst_mem_start = MemStart(dst_memory->index);
-    V<WordPtr> src_base = __ WordPtrAdd(src_mem_start, src_offset);
-    V<WordPtr> dst_base = __ WordPtrAdd(dst_mem_start, dst_offset);
-
-    // Try to use the largest types first for the transfer.
-    base::SmallVector<MemoryRepresentation, 5> memory_reps;
-    if (CpuFeatures::SupportsSimd128()) {
-      memory_reps = base::SmallVector<MemoryRepresentation, 5>(
-          {MemoryRepresentation::Simd128(), MemoryRepresentation::Uint64(),
-           MemoryRepresentation::Uint32(), MemoryRepresentation::Uint16(),
-           MemoryRepresentation::Uint8()});
-    } else {
-      memory_reps = base::SmallVector<MemoryRepresentation, 5>(
-          {MemoryRepresentation::Uint64(), MemoryRepresentation::Uint32(),
-           MemoryRepresentation::Uint16(), MemoryRepresentation::Uint8()});
+    V<WordPtr> src_base =
+        __ WordPtrAdd(MemStart(src_memory->index), src_offset);
+    V<WordPtr> dst_base =
+        __ WordPtrAdd(MemStart(dst_memory->index), dst_offset);
+    constexpr std::array kScalarReps = {
+        MemoryRepresentation::Uint8(), MemoryRepresentation::Uint16(),
+        MemoryRepresentation::Uint32(), MemoryRepresentation::Uint64()};
+    MemoryRepresentation rep =
+        size >= kSimd128Size && CpuFeatures::SupportsSimd128()
+            ? MemoryRepresentation::Simd128()
+            : kScalarReps[std::bit_width(std::min<uint32_t>(size, 8)) - 1];
+    const int32_t width = rep.SizeInBytes();
+    constexpr auto kind = LoadOp::Kind::RawAligned().NotLoadEliminable();
+    base::SmallVector<std::pair<OpIndex, int32_t>, 16> loads;
+    // Load every source byte before writing to a potentially overlapping range.
+    for (int32_t i = 0; i < size; i += width) {
+      // Back up a partial final transfer so it ends at the checked boundary.
+      const int32_t offset = std::min(i, size - width);
+      loads.emplace_back(__ Load(src_base, kind, rep, offset), offset);
     }
-
-    // Load all of the data into registers.
-    base::SmallVector<OpIndex, 16> loads;
-    int32_t load_bytes_remaining = bytes_to_copy;
-    int32_t load_offset = 0;
-    for (MemoryRepresentation mem_rep : memory_reps) {
-      RegisterRepresentation result_rep = mem_rep.ToRegisterRepresentation();
-      LoadOp::Kind load_kind = GetMemoryAccessKind(mem_rep, strategy);
-      DCHECK_EQ(load_kind, LoadOp::Kind::RawAligned().NotLoadEliminable());
-      uint8_t bytes_per_load = mem_rep.SizeInBytes();
-      unsigned num_loads = load_bytes_remaining / mem_rep.SizeInBytes();
-      for (unsigned i = 0; i < num_loads; ++i) {
-        loads.push_back(__ Load(src_base, OpIndex::Invalid(), load_kind,
-                                mem_rep, result_rep, load_offset));
-        load_offset += bytes_per_load;
-        load_bytes_remaining -= bytes_per_load;
-      }
+    for (const auto& [load, offset] : loads) {
+      __ Store(dst_base, load, kind, rep, kNoWriteBarrier, offset);
     }
-
-    // Copy to the destination.
-    int32_t store_bytes_remaining = bytes_to_copy;
-    int32_t store_offset = 0;
-    unsigned store_index = 0;
-    for (MemoryRepresentation mem_rep : memory_reps) {
-      StoreOp::Kind store_kind = GetMemoryAccessKind(mem_rep, strategy);
-      DCHECK_EQ(store_kind, StoreOp::Kind::RawAligned().NotLoadEliminable());
-      uint8_t bytes_per_store = mem_rep.SizeInBytes();
-      unsigned num_stores = store_bytes_remaining / mem_rep.SizeInBytes();
-      for (unsigned i = 0; i < num_stores; ++i) {
-        __ Store(dst_base, OpIndex::Invalid(), loads[store_index], store_kind,
-                 mem_rep, compiler::kNoWriteBarrier, store_offset);
-        ++store_index;
-        store_offset += bytes_per_store;
-        store_bytes_remaining -= bytes_per_store;
-      }
-    }
-    DCHECK_EQ(load_bytes_remaining, 0);
-    DCHECK_EQ(store_bytes_remaining, 0);
-    DCHECK_EQ(load_offset, store_offset);
-    DCHECK_EQ(store_index, loads.size());
   }
 
   void MemoryCopy(FullDecoder* decoder, const MemoryCopyImmediate& imm,
@@ -4951,13 +4923,18 @@ class TurboshaftGraphBuildingInterface
     // the register pressure will likely be too high.
 #ifdef V8_TARGET_ARCH_64_BIT
     DCHECK_IMPLIES(!size.op.valid(), __ generating_unreachable_operations());
-    if ((v8_flags.wasm_bulkmem_inlining) &&
+    if (v8_flags.wasm_bulkmem_inlining &&
         !__ generating_unreachable_operations()) {
-      static constexpr uint32_t kMaxInlineBytes = 112;
+#if V8_TARGET_ARCH_ARM64
+      static constexpr uint32_t kMaxInlineCopyBytes = 256;
+#else
+      // All loads are live until the first store. Limit SIMD register pressure.
+      static constexpr uint32_t kMaxInlineCopyBytes = 112;
+#endif
       if (SupportedOperations::HasFullUnalignedSupport()) {
         auto const_size =
             __ output_graph().Get(size.op).template TryCast<ConstantOp>();
-        if (const_size && const_size->integral() <= kMaxInlineBytes) {
+        if (const_size && const_size->integral() <= kMaxInlineCopyBytes) {
           InlineMemCopy(dst_memory, src_memory, dst_offset, src_offset, size_op,
                         static_cast<int32_t>(const_size->integral()));
           return;
@@ -4989,8 +4966,8 @@ class TurboshaftGraphBuildingInterface
     auto sig = FixedSizeSignature<MachineType>::Returns(MachineType::Pointer())
                    .Params(MachineType::Pointer(), MachineType::Pointer(),
                            MachineType::UintPtr());
-    CallC(&sig, ExternalReference::libc_memmove_function(),
-          {dst_base, src_base, size_op});
+    __ CallC(&sig, ExternalReference::libc_memmove_function(),
+             {dst_base, src_base, size_op});
   }
 
   void MemFillBoundsCheck(const WasmMemory* memory, V<WordPtr> offset,
@@ -5004,81 +4981,65 @@ class TurboshaftGraphBuildingInterface
         TrapId::kTrapMemOutOfBounds);
   }
 
-  void InlineMemFill(const WasmMemory* memory, V<WordPtr> offset,
-                     const V<Word32> value, V<WordPtr> size_op,
-                     int32_t bytes_to_copy) {
-    MemFillBoundsCheck(memory, offset, size_op);
-    // We've performed the bounds check above.
-    constexpr auto strategy = compiler::BoundsCheckResult::kDynamicallyChecked;
-
-    // Calculate the effective address of dst.
-    V<WordPtr> mem_start = MemStart(memory->index);
-    V<WordPtr> dst_base = __ WordPtrAdd(mem_start, offset);
-
-    // Build the value to store in both a simd register and scalar.
-    OpIndex scalar_val = __ Word32BitwiseAnd(value, 0xFF);
-    scalar_val =
-        __ Word32BitwiseOr(__ Word32ShiftLeft(scalar_val, 8), scalar_val);
-    scalar_val =
-        __ Word32BitwiseOr(__ Word32ShiftLeft(scalar_val, 16), scalar_val);
-
-    OpIndex simd_val =
-        CpuFeatures::SupportsSimd128()
-            ? __ Simd128Splat(
-                  value, compiler::turboshaft::Simd128SplatOp::Kind::kI8x16)
-            : OpIndex::Invalid();
-
-    // Use Simd128 if possible and for the vast bulk of the work.
-    base::SmallVector<MemoryRepresentation, 4> memory_reps;
-    if (CpuFeatures::SupportsSimd128()) {
-      memory_reps = base::SmallVector<MemoryRepresentation, 4>(
-          {MemoryRepresentation::Simd128(), MemoryRepresentation::Uint32(),
-           MemoryRepresentation::Uint16(), MemoryRepresentation::Uint8()});
-    } else {
-      memory_reps = base::SmallVector<MemoryRepresentation, 4>(
-          {MemoryRepresentation::Uint32(), MemoryRepresentation::Uint16(),
-           MemoryRepresentation::Uint8()});
+  void InlineMemFill(V<WordPtr> dst_base, V<Word32> value, int32_t size) {
+    constexpr auto kind = StoreOp::Kind::RawAligned().NotLoadEliminable();
+    int32_t offset = 0;
+    if (size >= kSimd128Size && CpuFeatures::SupportsSimd128()) {
+      OpIndex fill = __ Simd128Splat(
+          value, compiler::turboshaft::Simd128SplatOp::Kind::kI8x16);
+      while (offset + kSimd128Size <= size) {
+        __ Store(dst_base, fill, kind, MemoryRepresentation::Simd128(),
+                 kNoWriteBarrier, offset);
+        offset += kSimd128Size;
+      }
+      if (offset != size) {
+        // Overlap the previous store so the final vector ends at the boundary.
+        __ Store(dst_base, fill, kind, MemoryRepresentation::Simd128(),
+                 kNoWriteBarrier, size - kSimd128Size);
+      }
+      return;
     }
 
-    // Write to the destination.
-    int32_t store_bytes_remaining = bytes_to_copy;
-    int32_t store_offset = 0;
-    for (MemoryRepresentation mem_rep : memory_reps) {
-      StoreOp::Kind store_kind = GetMemoryAccessKind(mem_rep, strategy);
-      DCHECK_EQ(store_kind, StoreOp::Kind::RawAligned().NotLoadEliminable());
-      uint8_t bytes_per_store = mem_rep.SizeInBytes();
-      unsigned num_stores = store_bytes_remaining / mem_rep.SizeInBytes();
-      OpIndex val_to_store =
-          bytes_per_store == kSimd128Size ? simd_val : scalar_val;
-
-      for (unsigned i = 0; i < num_stores; ++i) {
-        __ Store(dst_base, OpIndex::Invalid(), val_to_store, store_kind,
-                 mem_rep, compiler::kNoWriteBarrier, store_offset);
-        store_offset += bytes_per_store;
-        store_bytes_remaining -= bytes_per_store;
+    V<Word32> scalar = value;
+    if (size >= 2) {
+      scalar = __ Word32BitwiseAnd(value, 0xff);
+      scalar = __ Word32BitwiseOr(__ Word32ShiftLeft(scalar, 8), scalar);
+      if (size >= 4) {
+        scalar = __ Word32BitwiseOr(__ Word32ShiftLeft(scalar, 16), scalar);
       }
     }
-    DCHECK_EQ(store_bytes_remaining, 0);
-    DCHECK_EQ(store_offset, bytes_to_copy);
+    for (MemoryRepresentation rep :
+         {MemoryRepresentation::Uint32(), MemoryRepresentation::Uint16(),
+          MemoryRepresentation::Uint8()}) {
+      int32_t width = rep.SizeInBytes();
+      while (offset + width <= size) {
+        __ Store(dst_base, scalar, kind, rep, kNoWriteBarrier, offset);
+        offset += width;
+      }
+    }
   }
 
   void MemoryFill(FullDecoder* decoder, const MemoryIndexImmediate& imm,
                   const Value& dst, const Value& value, const Value& size) {
-    AddressType address_type = imm.memory->address_type;
+    const WasmMemory* memory = imm.memory;
+    AddressType address_type = memory->address_type;
     V<WordPtr> dst_offset =
         MemoryAddressToUintPtrOrOOBTrap(address_type, dst.get<Word>());
     V<WordPtr> size_op =
         MemoryAddressToUintPtrOrOOBTrap(address_type, size.get<Word>());
+    MemFillBoundsCheck(memory, dst_offset, size_op);
+    V<WordPtr> dst_mem_start = MemStart(memory->index);
+    V<WordPtr> dst_base = __ WordPtrAdd(dst_mem_start, dst_offset);
 
     DCHECK_IMPLIES(!size.op.valid(), __ generating_unreachable_operations());
-    if ((v8_flags.wasm_bulkmem_inlining) &&
+    if (v8_flags.wasm_bulkmem_inlining &&
         !__ generating_unreachable_operations()) {
-      static constexpr uint32_t kMaxInlineBytes = 144;
+      static constexpr uint32_t kMaxInlineBytes = 256;
       if (SupportedOperations::HasFullUnalignedSupport()) {
         auto const_size =
             __ output_graph().Get(size.op).template TryCast<ConstantOp>();
         if (const_size && const_size->integral() <= kMaxInlineBytes) {
-          InlineMemFill(imm.memory, dst_offset, value.get<Word32>(), size_op,
+          InlineMemFill(dst_base, value.get<Word32>(),
                         static_cast<int32_t>(const_size->integral()));
           return;
         }
@@ -5087,45 +5048,37 @@ class TurboshaftGraphBuildingInterface
 
 #if V8_TARGET_ARCH_ARM64
     if (CpuFeatures::IsSupported(MOPS)) {
-      const WasmMemory* memory = imm.memory;
-      MemFillBoundsCheck(memory, dst_offset, size_op);
-      // Calculate the effective address of dst.
-      V<WordPtr> dst_mem_start = MemStart(memory->index);
-      V<WordPtr> dst_base = __ WordPtrAdd(dst_mem_start, dst_offset);
       __ MemoryFill(dst_base, value.get<Word32>(), size_op);
       return;
     }
 #endif  // V8_TARGET_ARCH_ARM64
 
-    const WasmMemory* memory = imm.memory;
-    MemFillBoundsCheck(memory, dst_offset, size_op);
-    V<WordPtr> dst_mem_start = MemStart(memory->index);
-    V<WordPtr> dst_base = __ WordPtrAdd(dst_mem_start, dst_offset);
-
     auto sig = FixedSizeSignature<MachineType>::Returns(MachineType::Pointer())
                    .Params(MachineType::Pointer(), MachineType::Int32(),
                            MachineType::UintPtr());
-    CallC(&sig, ExternalReference::libc_memset_function(),
-          {dst_base, __ Word32BitwiseAnd(value.get<Word32>(), 0xFF), size_op});
+    __ CallC(
+        &sig, ExternalReference::libc_memset_function(),
+        {dst_base, __ Word32BitwiseAnd(value.get<Word32>(), 0xFF), size_op});
   }
 
   void DataDrop(FullDecoder* decoder, const IndexImmediate& imm) {
     auto sig = FixedSizeSignature<MachineType>::Params(MachineType::Pointer(),
                                                        MachineType::Uint32());
-    CallC(
+    __ CallC(
         &sig, ExternalReference::wasm_data_drop(),
         {__ BitcastHeapObjectToWordPtr(instance_cache_.trusted_instance_data()),
          __ Word32Constant(imm.index)});
   }
 
-  void TableGet(FullDecoder* decoder, const Value& index, Value* result,
-                const TableIndexImmediate& imm) {
+  std::pair<V<FixedArray>, V<WordPtr>> CheckTableBoundsAndLoadEntries(
+      FullDecoder* decoder, const Value& index,
+      const TableIndexImmediate& imm) {
+    V<WordPtr> index_wordptr = TableAddressToUintPtrOrOOBTrap(
+        imm.table->address_type, index.get<Word>());
     V<WasmTableObject> table = LoadTable(decoder, imm);
     V<Smi> size_smi = __ Load(table, LoadOp::Kind::TaggedBase(),
                               MemoryRepresentation::TaggedSigned(),
                               offsetof(WasmTableObject, current_length_));
-    V<WordPtr> index_wordptr = TableAddressToUintPtrOrOOBTrap(
-        imm.table->address_type, index.get<Word>());
     DCHECK_GE(kSmiMaxValue, wasm::max_table_size());
     V<Word32> in_bounds = __ UintPtrLessThan(
         index_wordptr, __ ChangeUint32ToUintPtr(__ UntagSmi(size_smi)));
@@ -5133,6 +5086,13 @@ class TurboshaftGraphBuildingInterface
     V<FixedArray> entries = __ Load(table, LoadOp::Kind::TaggedBase(),
                                     MemoryRepresentation::TaggedPointer(),
                                     offsetof(WasmTableObject, entries_));
+    return {entries, index_wordptr};
+  }
+
+  void TableGet(FullDecoder* decoder, const Value& index, Value* result,
+                const TableIndexImmediate& imm) {
+    auto [entries, index_wordptr] =
+        CheckTableBoundsAndLoadEntries(decoder, index, imm);
     OpIndex entry = __ LoadFixedArrayElement(entries, index_wordptr);
 
     if (imm.table->type.ref_type_kind() == RefTypeKind::kFunction) {
@@ -5169,16 +5129,28 @@ class TurboshaftGraphBuildingInterface
 
   void TableSet(FullDecoder* decoder, const Value& index, const Value& value,
                 const TableIndexImmediate& imm) {
-    V<WordPtr> index_wordptr = TableAddressToUintPtrOrOOBTrap(
-        imm.table->address_type, index.get<Word>());
-
     if (imm.table->type.ref_type_kind() == RefTypeKind::kFunction) {
+      V<WordPtr> index_wordptr = TableAddressToUintPtrOrOOBTrap(
+          imm.table->address_type, index.get<Word>());
       CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmTableSetFuncRef>(
           decoder, {__ IntPtrConstant(imm.index), index_wordptr, value.op});
-    } else {
-      CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmTableSet>(
-          decoder, {__ IntPtrConstant(imm.index), index_wordptr, value.op});
+      return;
     }
+    // Non-function tables do not have any dispatch table or other side data
+    // to update, so we can inline the bounds check and the store (mirroring
+    // the {WasmTableSet} builtin). This avoids the builtin call and allows
+    // the table, length and entries loads to be optimized.
+    auto [entries, index_wordptr] =
+        CheckTableBoundsAndLoadEntries(decoder, index, imm);
+    // {kStruct}, {kArray}, and {kCont} values (including {WasmNull}) are
+    // always HeapObjects and never Smis, whereas {kOther} includes Smi-capable
+    // types such as {i31ref}, {anyref}, {eqref}, and {externref}.
+    compiler::WriteBarrierKind write_barrier =
+        imm.table->type.ref_type_kind() == RefTypeKind::kOther
+            ? compiler::kFullWriteBarrier
+            : compiler::kPointerWriteBarrier;
+    __ StoreFixedArrayElement(entries, index_wordptr, value.get<Object>(),
+                              write_barrier);
   }
 
   void TableInit(FullDecoder* decoder, const TableInitImmediate& imm,
@@ -5233,7 +5205,7 @@ class TurboshaftGraphBuildingInterface
     } else {
       GOTO_IF(UNLIKELY(__ TruncateWord64ToWord32(
                   __ Word64ShiftRightLogical(delta.get<Word64>(), 32))),
-              end, __ Word32Constant(-1));
+              end, -1);
       delta_wordptr = V<WordPtr>::CastIfNeeded(
           __ TruncateWord64ToWord32(delta.get<Word64>()));
     }
@@ -5529,7 +5501,7 @@ class TurboshaftGraphBuildingInterface
     __ WasmBoundsCheckArray(array_value, index.get<Word32>(), array_obj.type);
     ValueKind kind = expected_value.type.kind();
     V<Word32> offset = __ Word32Add(
-        __ Word32Constant(WasmArray::HeaderSize(array_obj.type.is_shared())),
+        WasmArray::HeaderSize(array_obj.type.is_shared()),
         __ Word32ShiftLeft(index.get<Word32>(), value_kind_size_log2(kind)));
     ManagedObjectWait(decoder, array_obj, offset, waitqueue, expected_value,
                       timeout_ns, result);
@@ -5545,9 +5517,9 @@ class TurboshaftGraphBuildingInterface
     auto sig = FixedSizeSignature<MachineType>::Returns(MachineType::Int32())
                    .Params(MachineType::Pointer(), MachineType::Int32());
     result->op =
-        CallC(&sig, ExternalReference::wasm_waitqueue_notify(),
-              {__ BitcastHeapObjectToWordPtr(waitqueue.get<HeapObject>()),
-               max_waiters.op});
+        __ CallC(&sig, ExternalReference::wasm_waitqueue_notify(),
+                 {__ BitcastHeapObjectToWordPtr(waitqueue.get<HeapObject>()),
+                  max_waiters.op});
   }
 
   void WaitqueueNew(FullDecoder* decoder, Value* result) {
@@ -5789,8 +5761,8 @@ class TurboshaftGraphBuildingInterface
                                 MachineType::Uint32(), MachineType::Uint32()};
         MachineSignature sig(0, 5, arg_types);
 
-        CallC(&sig, ExternalReference::wasm_array_copy(),
-              {dst_array, dst_index.op, src_array, src_index.op, length.op});
+        __ CallC(&sig, ExternalReference::wasm_array_copy(),
+                 {dst_array, dst_index.op, src_array, src_index.op, length.op});
       } ELSE {
         V<Word32> src_end_index = __ Word32Sub(
             __ Word32Add(src_index.get<Word32>(), length.get<Word32>()), 1);
@@ -5803,7 +5775,7 @@ class TurboshaftGraphBuildingInterface
           ScopedVar<Word32> src_index_loop(this, src_end_index);
           ScopedVar<Word32> dst_index_loop(this, dst_end_index);
 
-          WHILE(__ Word32Constant(1)) {
+          WHILE(1) {
             V<Any> value =
                 __ ArrayGet(src_array, src_index_loop, src_imm.array_type, true,
                             {}, src.type.is_shared());
@@ -5822,7 +5794,7 @@ class TurboshaftGraphBuildingInterface
           ScopedVar<Word32> src_index_loop(this, src_index.get<Word32>());
           ScopedVar<Word32> dst_index_loop(this, dst_index.get<Word32>());
 
-          WHILE(__ Word32Constant(1)) {
+          WHILE(1) {
             V<Any> value =
                 __ ArrayGet(src_array, src_index_loop, src_imm.array_type, true,
                             {}, src.type.is_shared());
@@ -5908,50 +5880,17 @@ class TurboshaftGraphBuildingInterface
   }
 
   void RefI31(FullDecoder* decoder, const Value& input, Value* result) {
-    if constexpr (SmiValuesAre31Bits()) {
-      V<Word32> shifted =
-          __ Word32ShiftLeft(input.get<Word32>(), kSmiTagSize + kSmiShiftSize);
-      result->op = __ ChangeUint32ToUintPtr(shifted);
-    } else {
-      // Set the topmost bit to sign-extend the second bit. This way,
-      // interpretation in JS (if this value escapes there) will be the same as
-      // i31.get_s.
-      V<WordPtr> input_wordptr = __ ChangeUint32ToUintPtr(input.get<Word32>());
-      result->op = __ WordPtrShiftRightArithmetic(
-          __ WordPtrShiftLeft(input_wordptr, kSmiShiftSize + kSmiTagSize + 1),
-          1);
-    }
-    result->op = __ AnnotateWasmType(
-        __ BitcastWordPtrToSmi(result->get<WordPtr>()), result->type);
+    result->op = __ WasmRefI31(input.get<Word32>(), result->type.is_shared());
   }
 
   void I31GetS(FullDecoder* decoder, const Value& input, Value* result) {
     V<Smi> input_non_null = NullCheck<Smi>(input);
-    if constexpr (SmiValuesAre31Bits()) {
-      result->op = __ Word32ShiftRightArithmeticShiftOutZeros(
-          __ TruncateWordPtrToWord32(__ BitcastSmiToWordPtr(input_non_null)),
-          kSmiTagSize + kSmiShiftSize);
-    } else {
-      // Topmost bit is already sign-extended.
-      result->op = __ TruncateWordPtrToWord32(
-          __ WordPtrShiftRightArithmeticShiftOutZeros(
-              __ BitcastSmiToWordPtr(input_non_null),
-              kSmiTagSize + kSmiShiftSize));
-    }
+    result->op = __ WasmI31Get(input_non_null, /*is_signed=*/true);
   }
 
   void I31GetU(FullDecoder* decoder, const Value& input, Value* result) {
     V<Smi> input_non_null = NullCheck<Smi>(input);
-    if constexpr (SmiValuesAre31Bits()) {
-      result->op = __ Word32ShiftRightLogical(
-          __ TruncateWordPtrToWord32(__ BitcastSmiToWordPtr(input_non_null)),
-          kSmiTagSize + kSmiShiftSize);
-    } else {
-      // Topmost bit is sign-extended, remove it.
-      result->op = __ TruncateWordPtrToWord32(__ WordPtrShiftRightLogical(
-          __ WordPtrShiftLeft(__ BitcastSmiToWordPtr(input_non_null), 1),
-          kSmiTagSize + kSmiShiftSize + 1));
-    }
+    result->op = __ WasmI31Get(input_non_null, /*is_signed=*/false);
   }
 
   void RefGetDesc(FullDecoder* decoder, ModuleTypeIndex struct_index,
@@ -5992,7 +5931,6 @@ class TurboshaftGraphBuildingInterface
 
   void RefCast(FullDecoder* decoder, const Value& object, Value* result) {
     if (v8_flags.wasm_assume_ref_cast_succeeds) {
-      // TODO(14108): Implement type guards.
       Forward(decoder, object, result);
       return;
     }
@@ -6008,7 +5946,6 @@ class TurboshaftGraphBuildingInterface
   void RefCastDescEq(FullDecoder* decoder, const Value& object,
                      const Value& desc, Value* result) {
     if (v8_flags.wasm_assume_ref_cast_succeeds) {
-      // TODO(14108): Implement type guards.
       Forward(decoder, object, result);
       return;
     }
@@ -6021,7 +5958,6 @@ class TurboshaftGraphBuildingInterface
   void RefCastAbstract(FullDecoder* decoder, const Value& object, HeapType type,
                        Value* result, bool null_succeeds) {
     if (v8_flags.wasm_assume_ref_cast_succeeds) {
-      // TODO(14108): Implement type guards.
       Forward(decoder, object, result);
       return;
     }
@@ -6290,12 +6226,12 @@ class TurboshaftGraphBuildingInterface
                          ValueType a_type, ValueType b_type) {
     Label<Word32> done(&asm_);
     // Covers "identical string pointer" and "both are null" cases.
-    GOTO_IF(__ TaggedEqual(a, b), done, __ Word32Constant(1));
+    GOTO_IF(__ TaggedEqual(a, b), done, 1);
     if (a_type.is_nullable()) {
-      GOTO_IF(__ IsNull(a, a_type), done, __ Word32Constant(0));
+      GOTO_IF(__ IsNull(a, a_type), done, 0);
     }
     if (b_type.is_nullable()) {
-      GOTO_IF(__ IsNull(b, b_type), done, __ Word32Constant(0));
+      GOTO_IF(__ IsNull(b, b_type), done, 0);
     }
 
     // Strings with unequal lengths can't be equal.
@@ -6303,7 +6239,7 @@ class TurboshaftGraphBuildingInterface
         __ LoadField<Word32>(a, AccessBuilder::ForStringLength());
     V<Word32> b_length =
         __ LoadField<Word32>(b, AccessBuilder::ForStringLength());
-    GOTO_IF_NOT(__ Word32Equal(a_length, b_length), done, __ Word32Constant(0));
+    GOTO_IF_NOT(__ Word32Equal(a_length, b_length), done, 0);
 
     // Comparing the strings' hashes before calling the builtin has been tried,
     // but isn't likely to be useful unless Wasm gains an ability to trigger
@@ -6478,16 +6414,15 @@ class TurboshaftGraphBuildingInterface
     GOTO_IF_NOT(is_lead_surrogate, done, lead);
     V<Word32> trail_offset = __ Word32Add(offset, 1);
     GOTO_IF_NOT(__ Uint32LessThan(trail_offset, length), done, lead);
-    V<Word32> trail = __ Load(
-        base_ptr, __ WordPtrAdd(object_offset, __ IntPtrConstant(2)),
-        LoadOp::Kind::RawAligned().Immutable(), MemoryRepresentation::Uint16());
+    V<Word32> trail = __ Load(base_ptr, __ WordPtrAdd(object_offset, 2),
+                              LoadOp::Kind::RawAligned().Immutable(),
+                              MemoryRepresentation::Uint16());
     V<Word32> is_trail_surrogate =
         __ Word32Equal(__ Word32BitwiseAnd(trail, 0xFC00), 0xDC00);
     GOTO_IF_NOT(is_trail_surrogate, done, lead);
-    V<Word32> surrogate_bias =
-        __ Word32Constant(0x10000 - (0xD800 << 10) - 0xDC00);
+    constexpr uint32_t kSurrogateBias = 0x10000 - (0xD800 << 10) - 0xDC00;
     V<Word32> result = __ Word32Add(__ Word32ShiftLeft(lead, 10),
-                                    __ Word32Add(trail, surrogate_bias));
+                                    __ Word32Add(trail, kSurrogateBias));
     GOTO(done, result);
 
     // One-byte.
@@ -6604,17 +6539,15 @@ class TurboshaftGraphBuildingInterface
 
     V<Word32> raw_hash = __ template LoadField<Word32>(
         string_val, compiler::AccessBuilder::ForNameRawHashField());
-    V<Word32> hash_not_computed_mask =
-        __ Word32Constant(static_cast<int32_t>(Name::kHashNotComputedMask));
-    static_assert(Name::HashFieldTypeBits::kShift == 0);
+    static_assert(Name::Hash::HashFieldTypeBits::kShift == 0);
     V<Word32> hash_not_computed =
-        __ Word32BitwiseAnd(raw_hash, hash_not_computed_mask);
+        __ Word32BitwiseAnd(raw_hash, Name::kHashNotComputedMask);
     GOTO_IF(hash_not_computed, runtime_label);
 
     // Fast path if hash is already computed: Decode raw hash value.
-    static_assert(Name::HashBits::kLastUsedBit == kBitsPerInt - 1);
+    static_assert(Name::Hash::HashBits::kLastUsedBit == kBitsPerInt - 1);
     V<Word32> hash = __ Word32ShiftRightLogical(
-        raw_hash, static_cast<int32_t>(Name::HashBits::kShift));
+        raw_hash, static_cast<int32_t>(Name::Hash::HashBits::kShift));
     GOTO(end_label, hash);
 
     BIND(runtime_label);
@@ -6628,7 +6561,12 @@ class TurboshaftGraphBuildingInterface
   }
 
   void Forward(FullDecoder* decoder, const Value& from, Value* to) {
-    to->op = from.op;
+    if (to->type.is_ref() &&
+        !IsSubtypeOf(from.type, to->type, decoder->module_)) {
+      to->op = __ AnnotateWasmType(from.get<Object>(), to->type);
+    } else {
+      to->op = from.op;
+    }
   }
 
  private:
@@ -7108,20 +7046,12 @@ class TurboshaftGraphBuildingInterface
         builder.AllocateFrameStateData(*frame_state_info, zone));
   }
 
-  void DeoptIfNot(FullDecoder* decoder, OpIndex deopt_condition,
-                  V<EagerFrameState> frame_state) {
+  void DeoptIfNot(OpIndex deopt_condition, V<EagerFrameState> frame_state) {
     CHECK(deopts_enabled());
     DCHECK(frame_state.valid());
     __ DeoptimizeIfNot(deopt_condition, frame_state,
                        DeoptimizeReason::kWrongCallTarget,
                        compiler::FeedbackSource());
-  }
-
-  void Deopt(FullDecoder* decoder, V<EagerFrameState> frame_state) {
-    CHECK(deopts_enabled());
-    DCHECK(frame_state.valid());
-    __ Deoptimize(frame_state, DeoptimizeReason::kWrongCallTarget,
-                  compiler::FeedbackSource());
   }
 
   uint32_t GetLiftoffFrameSize(const FullDecoder* decoder) {
@@ -7206,7 +7136,7 @@ class TurboshaftGraphBuildingInterface
              compiler::WriteBarrierKind::kNoWriteBarrier);
     MachineType reps[]{MachineType::Int32(), MachineType::Pointer()};
     MachineSignature sig(1, 1, reps);
-    V<Word32> overflow = CallC(&sig, ccall_ref, stack_slot);
+    V<Word32> overflow = __ CallC<Word32>(&sig, ccall_ref, stack_slot);
     return {stack_slot, overflow};
   }
 
@@ -7231,7 +7161,7 @@ class TurboshaftGraphBuildingInterface
              compiler::WriteBarrierKind::kNoWriteBarrier);
     MachineType reps[]{MachineType::Pointer()};
     MachineSignature sig(0, 1, reps);
-    CallC(&sig, ccall_ref, stack_slot);
+    __ CallC(&sig, ccall_ref, stack_slot);
     return __ Load(stack_slot, LoadOp::Kind::RawAligned(), int64);
   }
 
@@ -7246,7 +7176,7 @@ class TurboshaftGraphBuildingInterface
              input_representation, compiler::WriteBarrierKind::kNoWriteBarrier);
     MachineType reps[]{MachineType::Pointer()};
     MachineSignature sig(0, 1, reps);
-    CallC(&sig, ccall_ref, stack_slot);
+    __ CallC(&sig, ccall_ref, stack_slot);
     return __ Load(stack_slot, LoadOp::Kind::RawAligned(),
                    result_representation);
   }
@@ -7264,7 +7194,7 @@ class TurboshaftGraphBuildingInterface
 
     MachineType sig_types[] = {MachineType::Int32(), MachineType::Pointer()};
     MachineSignature sig(1, 1, sig_types);
-    OpIndex rc = CallC(&sig, ccall_ref, stack_slot);
+    OpIndex rc = __ CallC(&sig, ccall_ref, stack_slot);
     __ TrapIf(__ Word32Equal(rc, 0), trap_zero);
     __ TrapIf(__ Word32Equal(rc, -1), TrapId::kTrapDivUnrepresentable);
     return __ Load(stack_slot, LoadOp::Kind::RawAligned(), int64_rep);
@@ -7368,16 +7298,14 @@ class TurboshaftGraphBuildingInterface
             // Not NaN.
             IF (__ Float32LessThan(arg, 0)) {
               // Negative arg.
-              GOTO(done,
-                   __ Word32Constant(std::numeric_limits<int32_t>::min()));
+              GOTO(done, std::numeric_limits<int32_t>::min());
             } ELSE {
               // Positive arg.
-              GOTO(done,
-                   __ Word32Constant(std::numeric_limits<int32_t>::max()));
+              GOTO(done, std::numeric_limits<int32_t>::max());
             }
           } ELSE {
             // NaN.
-            GOTO(done, __ Word32Constant(0));
+            GOTO(done, 0);
           }
         }
         BIND(done, result);
@@ -7400,15 +7328,14 @@ class TurboshaftGraphBuildingInterface
             // Not NaN.
             IF (__ Float32LessThan(arg, 0)) {
               // Negative arg.
-              GOTO(done, __ Word32Constant(0));
+              GOTO(done, 0);
             } ELSE {
               // Positive arg.
-              GOTO(done,
-                   __ Word32Constant(std::numeric_limits<uint32_t>::max()));
+              GOTO(done, std::numeric_limits<uint32_t>::max());
             }
           } ELSE {
             // NaN.
-            GOTO(done, __ Word32Constant(0));
+            GOTO(done, 0);
           }
         }
         BIND(done, result);
@@ -7431,16 +7358,14 @@ class TurboshaftGraphBuildingInterface
             // Not NaN.
             IF (__ Float64LessThan(arg, 0)) {
               // Negative arg.
-              GOTO(done,
-                   __ Word32Constant(std::numeric_limits<int32_t>::min()));
+              GOTO(done, std::numeric_limits<int32_t>::min());
             } ELSE {
               // Positive arg.
-              GOTO(done,
-                   __ Word32Constant(std::numeric_limits<int32_t>::max()));
+              GOTO(done, std::numeric_limits<int32_t>::max());
             }
           } ELSE {
             // NaN.
-            GOTO(done, __ Word32Constant(0));
+            GOTO(done, 0);
           }
         }
         BIND(done, result);
@@ -7463,15 +7388,14 @@ class TurboshaftGraphBuildingInterface
             // Not NaN.
             IF (__ Float64LessThan(arg, 0)) {
               // Negative arg.
-              GOTO(done, __ Word32Constant(0));
+              GOTO(done, 0);
             } ELSE {
               // Positive arg.
-              GOTO(done,
-                   __ Word32Constant(std::numeric_limits<uint32_t>::max()));
+              GOTO(done, std::numeric_limits<uint32_t>::max());
             }
           } ELSE {
             // NaN.
-            GOTO(done, __ Word32Constant(0));
+            GOTO(done, 0);
           }
         }
         BIND(done, result);
@@ -7499,16 +7423,14 @@ class TurboshaftGraphBuildingInterface
             // Not NaN.
             IF (__ Float32LessThan(arg, 0)) {
               // Negative arg.
-              GOTO(done,
-                   __ Word64Constant(std::numeric_limits<int64_t>::min()));
+              GOTO(done, std::numeric_limits<int64_t>::min());
             } ELSE {
               // Positive arg.
-              GOTO(done,
-                   __ Word64Constant(std::numeric_limits<int64_t>::max()));
+              GOTO(done, std::numeric_limits<int64_t>::max());
             }
           } ELSE {
             // NaN.
-            GOTO(done, __ Word64Constant(int64_t{0}));
+            GOTO(done, 0);
           }
         }
         BIND(done, result);
@@ -7537,15 +7459,14 @@ class TurboshaftGraphBuildingInterface
             // Not NaN.
             IF (__ Float32LessThan(arg, 0)) {
               // Negative arg.
-              GOTO(done, __ Word64Constant(int64_t{0}));
+              GOTO(done, 0);
             } ELSE {
               // Positive arg.
-              GOTO(done,
-                   __ Word64Constant(std::numeric_limits<uint64_t>::max()));
+              GOTO(done, std::numeric_limits<uint64_t>::max());
             }
           } ELSE {
             // NaN.
-            GOTO(done, __ Word64Constant(int64_t{0}));
+            GOTO(done, 0);
           }
         }
         BIND(done, result);
@@ -7574,16 +7495,14 @@ class TurboshaftGraphBuildingInterface
             // Not NaN.
             IF (__ Float64LessThan(arg, 0)) {
               // Negative arg.
-              GOTO(done,
-                   __ Word64Constant(std::numeric_limits<int64_t>::min()));
+              GOTO(done, std::numeric_limits<int64_t>::min());
             } ELSE {
               // Positive arg.
-              GOTO(done,
-                   __ Word64Constant(std::numeric_limits<int64_t>::max()));
+              GOTO(done, std::numeric_limits<int64_t>::max());
             }
           } ELSE {
             // NaN.
-            GOTO(done, __ Word64Constant(int64_t{0}));
+            GOTO(done, 0);
           }
         }
         BIND(done, result);
@@ -7612,15 +7531,14 @@ class TurboshaftGraphBuildingInterface
             // Not NaN.
             IF (__ Float64LessThan(arg, 0)) {
               // Negative arg.
-              GOTO(done, __ Word64Constant(int64_t{0}));
+              GOTO(done, 0);
             } ELSE {
               // Positive arg.
-              GOTO(done,
-                   __ Word64Constant(std::numeric_limits<uint64_t>::max()));
+              GOTO(done, std::numeric_limits<uint64_t>::max());
             }
           } ELSE {
             // NaN.
-            GOTO(done, __ Word64Constant(int64_t{0}));
+            GOTO(done, 0);
           }
         }
         BIND(done, result);
@@ -7645,7 +7563,7 @@ class TurboshaftGraphBuildingInterface
           auto sig =
               FixedSizeSignature<MachineType>::Returns(MachineType::Uint32())
                   .Params(MachineType::Uint32());
-          return CallC(&sig, ExternalReference::wasm_word32_ctz(), arg);
+          return __ CallC(&sig, ExternalReference::wasm_word32_ctz(), arg);
         }
       case kExprI32Popcnt:
         if (SupportedOperations::word32_popcnt()) {
@@ -7654,7 +7572,7 @@ class TurboshaftGraphBuildingInterface
           auto sig =
               FixedSizeSignature<MachineType>::Returns(MachineType::Uint32())
                   .Params(MachineType::Uint32());
-          return CallC(&sig, ExternalReference::wasm_word32_popcnt(), arg);
+          return __ CallC(&sig, ExternalReference::wasm_word32_popcnt(), arg);
         }
       case kExprF32Floor:
         if (SupportedOperations::float32_round_down()) {
@@ -7741,8 +7659,8 @@ class TurboshaftGraphBuildingInterface
           auto sig =
               FixedSizeSignature<MachineType>::Returns(MachineType::Uint32())
                   .Params(MachineType::Uint64());
-          return __ ChangeUint32ToUint64(
-              CallC(&sig, ExternalReference::wasm_word64_ctz(), arg));
+          return __ ChangeUint32ToUint64(__ CallC<Word32>(
+              &sig, ExternalReference::wasm_word64_ctz(), arg));
         } else {
           // lower_word == 0 ? 32 + CTZ32(upper_word) : CTZ32(lower_word);
           OpIndex upper_word =
@@ -7754,12 +7672,14 @@ class TurboshaftGraphBuildingInterface
           Label<Word32> done(&asm_);
           IF (__ Word32Equal(lower_word, 0)) {
             GOTO(done,
-                 __ Word32Add(CallC(&sig, ExternalReference::wasm_word32_ctz(),
-                                    upper_word),
+                 __ Word32Add(__ CallC<Word32>(
+                                  &sig, ExternalReference::wasm_word32_ctz(),
+                                  upper_word),
                               32));
           } ELSE {
             GOTO(done,
-                 CallC(&sig, ExternalReference::wasm_word32_ctz(), lower_word));
+                 __ CallC<Word32>(&sig, ExternalReference::wasm_word32_ctz(),
+                                  lower_word));
           }
           BIND(done, result);
           return __ ChangeUint32ToUint64(result);
@@ -7773,8 +7693,8 @@ class TurboshaftGraphBuildingInterface
           auto sig =
               FixedSizeSignature<MachineType>::Returns(MachineType::Uint32())
                   .Params(MachineType::Uint64());
-          return __ ChangeUint32ToUint64(
-              CallC(&sig, ExternalReference::wasm_word64_popcnt(), arg));
+          return __ ChangeUint32ToUint64(__ CallC<Word32>(
+              &sig, ExternalReference::wasm_word64_popcnt(), arg));
         } else {
           // Emit two calls to wasm_word32_popcnt.
           OpIndex upper_word =
@@ -7784,9 +7704,10 @@ class TurboshaftGraphBuildingInterface
               FixedSizeSignature<MachineType>::Returns(MachineType::Uint32())
                   .Params(MachineType::Uint32());
           return __ ChangeUint32ToUint64(__ Word32Add(
-              CallC(&sig, ExternalReference::wasm_word32_popcnt(), lower_word),
-              CallC(&sig, ExternalReference::wasm_word32_popcnt(),
-                    upper_word)));
+              __ CallC<Word32>(&sig, ExternalReference::wasm_word32_popcnt(),
+                               lower_word),
+              __ CallC<Word32>(&sig, ExternalReference::wasm_word32_popcnt(),
+                               upper_word)));
         }
       case kExprI64Eqz:
         return __ Word64Equal(arg, 0);
@@ -7867,7 +7788,7 @@ class TurboshaftGraphBuildingInterface
         __ TrapIf(__ Word32Equal(rhs, 0), TrapId::kTrapRemByZero);
         Label<Word32> done(&asm_);
         IF (UNLIKELY(__ Word32Equal(rhs, -1))) {
-          GOTO(done, __ Word32Constant(0));
+          GOTO(done, 0);
         } ELSE {
           GOTO(done, __ Int32Mod(lhs, rhs));
         };
@@ -7899,7 +7820,7 @@ class TurboshaftGraphBuildingInterface
           return __ Word32RotateLeft(lhs, __ Word32BitwiseAnd(rhs, 0x1f));
         } else {
           return __ Word32RotateRight(
-              lhs, __ Word32Sub(32, __ Word32BitwiseAnd(rhs, 0x1f)));
+              lhs, __ Word32BitwiseAnd(__ Word32Sub(0, rhs), 0x1f));
         }
       case kExprI32Eq:
         return __ Word32Equal(lhs, rhs);
@@ -7956,7 +7877,7 @@ class TurboshaftGraphBuildingInterface
         __ TrapIf(__ Word64Equal(rhs, 0), TrapId::kTrapRemByZero);
         Label<Word64> done(&asm_);
         IF (UNLIKELY(__ Word64Equal(rhs, -1))) {
-          GOTO(done, __ Word64Constant(int64_t{0}));
+          GOTO(done, 0);
         } ELSE {
           GOTO(done, __ Int64Mod(lhs, rhs));
         };
@@ -7999,7 +7920,7 @@ class TurboshaftGraphBuildingInterface
         } else {
           return __ Word64RotateRight(
               lhs, __ Word32BitwiseAnd(
-                       __ Word32Sub(64, __ TruncateWord64ToWord32(rhs)), 0x3f));
+                       __ Word32Sub(0, __ TruncateWord64ToWord32(rhs)), 0x3f));
         }
       case kExprI64Eq:
         return __ Word64Equal(lhs, rhs);
@@ -8119,10 +8040,9 @@ class TurboshaftGraphBuildingInterface
       OpIndex effective_offset =
           __ WordPtrAdd(MemBuffer(memory->index, offset), converted_index);
 
-      V<Word32> cond = __ TruncateWordPtrToWord32(__ WordPtrBitwiseAnd(
-          effective_offset, __ IntPtrConstant(align_mask)));
-      __ TrapIfNot(__ Word32Equal(cond, __ Word32Constant(0)),
-                   TrapId::kTrapUnalignedAccess);
+      V<Word32> cond = __ TruncateWordPtrToWord32(
+          __ WordPtrBitwiseAnd(effective_offset, align_mask));
+      __ TrapIfNot(__ Word32Equal(cond, 0), TrapId::kTrapUnalignedAccess);
     }
 
     // If no bounds checks should be performed (for testing), just return the
@@ -8178,9 +8098,8 @@ class TurboshaftGraphBuildingInterface
         }
 #endif  // V8_TARGET_ARCH_ARM64
 
-        V<Word32> cond =
-            __ Uint64LessThan(V<Word64>::CastIfNeeded(converted_index),
-                              __ Word64Constant(effective_size));
+        V<Word32> cond = __ Uint64LessThan(
+            V<Word64>::CastIfNeeded(converted_index), effective_size);
         __ TrapIfNot(cond, TrapId::kTrapMemOutOfBounds);
       }
       return {converted_index, compiler::BoundsCheckResult::kTrapHandler};
@@ -8193,9 +8112,8 @@ class TurboshaftGraphBuildingInterface
     if (end_offset > memory->min_memory_size) {
       // The end offset is larger than the smallest memory.
       // Dynamically check the end offset against the dynamic memory size.
-      __ TrapIfNot(
-          __ UintPtrLessThan(__ UintPtrConstant(end_offset), memory_size),
-          TrapId::kTrapMemOutOfBounds);
+      __ TrapIfNot(__ UintPtrLessThan(end_offset, memory_size),
+                   TrapId::kTrapMemOutOfBounds);
     }
 
     // This produces a positive number since {end_offset <= min_size <=
@@ -8683,21 +8601,30 @@ class TurboshaftGraphBuildingInterface
   }
 
  private:
-  void MaybeSetPositionToParent(OpIndex call,
-                                CheckForException check_for_exception) {
-    // For tail calls that we transform to regular calls, we need to set the
-    // call's position to that of the inlined call node to get correct stack
-    // traces.
-    // In unreachable code the call is non-existent (OpIndex::Invalid()), so
-    // there is no operation to attach a position to.
-    if (check_for_exception == CheckForException::kCatchInParentFrame &&
-        !__ generating_unreachable_operations()) {
-      __ output_graph().operation_origins()[call] = WasmPositionToOpIndex(
+  OpIndex CallWithMaybeParentPosition(V<CallTarget> callee,
+                                      base::Vector<const OpIndex> args,
+                                      const TSCallDescriptor* descriptor,
+                                      CheckForException check_for_exception,
+                                      OpEffects effects) {
+    if (check_for_exception == CheckForException::kCatchInParentFrame) {
+      // For tail calls that we transform to regular calls, set the origin to
+      // the nearest non-tail inlined call site before emitting the call so
+      // CallOp, CheckExceptionOp, and DidntThrowOp (not just a multi-value
+      // MakeTupleOp wrapper) all receive the parent's source position.
+      DCHECK(mode_ == kInlinedUnhandled || mode_ == kInlinedWithCatch);
+      DCHECK(parent_position_.IsKnown());
+      OpIndex saved_origin = __ current_operation_origin();
+      __ SetCurrentOrigin(WasmPositionToOpIndex(
           parent_position_.ScriptOffset(),
           parent_position_.InliningId() == SourcePosition::kNotInlined
               ? kNoInliningId
-              : parent_position_.InliningId());
+              : parent_position_.InliningId()));
+      OpIndex call =
+          __ Call(callee, OpIndex::Invalid(), args, descriptor, effects);
+      __ SetCurrentOrigin(saved_origin);
+      return call;
     }
+    return __ Call(callee, OpIndex::Invalid(), args, descriptor, effects);
   }
 
   template <HandleEffects handle_effects = kNo>
@@ -8714,10 +8641,8 @@ class TurboshaftGraphBuildingInterface
         check_for_exception == CheckForException::kCatchInThisFrame;
     if (!handled_in_this_frame && mode_ != kInlinedWithCatch &&
         !handle_effects) {
-      OpIndex call =
-          __ Call(callee, OpIndex::Invalid(), args, descriptor, effects);
-      MaybeSetPositionToParent(call, check_for_exception);
-      return call;
+      return CallWithMaybeParentPosition(callee, args, descriptor,
+                                         check_for_exception, effects);
     }
 
     TSBlock* catch_block = nullptr;
@@ -8736,7 +8661,8 @@ class TurboshaftGraphBuildingInterface
       if (catch_block) {
         scope.emplace(asm_, exception_block);
       }
-      call = __ Call(callee, OpIndex::Invalid(), args, descriptor, effects);
+      call = CallWithMaybeParentPosition(callee, args, descriptor,
+                                         check_for_exception, effects);
       __ Goto(success_block);
     }
 
@@ -8753,8 +8679,6 @@ class TurboshaftGraphBuildingInterface
 
     __ Bind(success_block);
 
-    MaybeSetPositionToParent(call, check_for_exception);
-
     return call;
   }
 
@@ -8766,7 +8690,7 @@ class TurboshaftGraphBuildingInterface
              compiler::WriteBarrierKind::kNoWriteBarrier);
     MachineType reps[]{MachineType::Int32(), MachineType::Pointer()};
     MachineSignature sig(1, 1, reps);
-    return CallC(&sig, ref, stack_slot_param);
+    return __ CallC(&sig, ref, stack_slot_param);
   }
 
   V<Word32> CallCStackSlotToInt32(
@@ -8786,7 +8710,7 @@ class TurboshaftGraphBuildingInterface
     }
     MachineType reps[]{MachineType::Int32(), MachineType::Pointer()};
     MachineSignature sig(1, 1, reps);
-    return CallC(&sig, ref, stack_slot_param);
+    return __ CallC<Word32>(&sig, ref, stack_slot_param);
   }
 
   OpIndex CallCStackSlotToStackSlot(
@@ -8807,7 +8731,7 @@ class TurboshaftGraphBuildingInterface
     }
     MachineType reps[]{MachineType::Pointer()};
     MachineSignature sig(0, 1, reps);
-    CallC(&sig, ref, stack_slot_param);
+    __ CallC(&sig, ref, stack_slot_param);
     return __ Load(stack_slot_param, LoadOp::Kind::RawAligned(), res_type);
   }
 
@@ -9021,14 +8945,13 @@ class TurboshaftGraphBuildingInterface
     OpIndex cast_succeeds = __ WasmTypeCheck(object.get<Object>(), rtt, config);
     IF (cast_succeeds) {
       // Narrow type for the successful cast target branch.
-      Forward(decoder, object, value_on_branch);
+      value_on_branch->op =
+          __ AnnotateWasmType(object.get<Object>(), config.to);
       BrOrRet(decoder, br_depth);
     }
-    // Note: Differently to below for br_on_cast_fail, we do not Forward
-    // the value here to perform a TypeGuard. It can't be done here due to
-    // asymmetric decoder code. A Forward here would be popped from the stack
-    // and ignored by the decoder. Therefore the decoder has to call Forward
-    // itself.
+    // Note: Unlike BrOnCastFailImpl below, we do not annotate the fallthrough
+    // value here. Due to asymmetric decoder code, the fallthrough value is
+    // pushed after BrOnCastImpl returns, so the decoder calls Forward itself.
   }
 
   void BrOnCastFailImpl(FullDecoder* decoder, V<Map> rtt,
@@ -9038,10 +8961,14 @@ class TurboshaftGraphBuildingInterface
     V<Word32> cast_succeeds =
         __ WasmTypeCheck(object.get<Object>(), rtt, config);
     IF_NOT (cast_succeeds) {
-      // It is necessary in case of {null_succeeds} to forward the value.
-      // This will add a TypeGuard to the non-null type (as in this case the
-      // object is non-nullable).
-      Forward(decoder, object, decoder->stack_value(1));
+      if (null_succeeds && object.type.is_nullable()) {
+        // Null would have succeeded the cast, so on the failing branch the
+        // object is guaranteed to be non-null.
+        decoder->stack_value(1)->op =
+            __ AnnotateWasmType(object.get<Object>(), object.type.AsNonNull());
+      } else {
+        Forward(decoder, object, decoder->stack_value(1));
+      }
       BrOrRet(decoder, br_depth);
     }
     // Narrow type for the successful cast fallthrough branch.
@@ -9172,8 +9099,7 @@ class TurboshaftGraphBuildingInterface
     // The builtin cannot handle s128 values other than 0.
     if (!(element_type == wasm::kWasmS128 && !IsSimd128ZeroConstant(value))) {
       constexpr uint32_t kArrayNewMinimumSizeForMemSet = 16;
-      IF_NOT (__ Uint32LessThan(
-                  length, __ Word32Constant(kArrayNewMinimumSizeForMemSet))) {
+      IF_NOT (__ Uint32LessThan(length, kArrayNewMinimumSizeForMemSet)) {
         OpIndex stack_slot = StoreInStackSlot(value, element_type);
         MachineType arg_types[]{
             MachineType::TaggedPointer(), MachineType::Uint32(),
@@ -9181,9 +9107,9 @@ class TurboshaftGraphBuildingInterface
             MachineType::Uint32(),        MachineType::Pointer()};
         MachineSignature sig(0, 6, arg_types);
         int write_barrier_bool = write_barrier == kFullWriteBarrier ? 1 : 0;
-        CallC(&sig, ExternalReference::wasm_array_fill(),
-              {array, index, length, __ Word32Constant(write_barrier_bool),
-               __ Word32Constant(element_type.raw_bit_field()), stack_slot});
+        __ CallC(&sig, ExternalReference::wasm_array_fill(),
+                 {array, index, length, __ Word32Constant(write_barrier_bool),
+                  __ Word32Constant(element_type.raw_bit_field()), stack_slot});
         GOTO(done);
       }
     }
@@ -9344,24 +9270,28 @@ class TurboshaftGraphBuildingInterface
 
     // If this is eager streaming compilation, the inlinee might not have been
     // validated yet, so do that now.
-    if (V8_UNLIKELY(validate_inlinees_ == kMustValidate) &&
-        ValidateFunctionBody(decoder->zone_, decoder->enabled_,
-                             decoder->module_, decoder->detected_, inlinee_body)
-            .failed()) {
-      // At this point we cannot easily raise a compilation error any more.
-      // Since this situation is highly unlikely though, we just ignore this
-      // inlinee, emit a regular call, and move on. The same validation error
-      // will be triggered again when actually compiling the invalid function.
-      V<WordPtr> callee =
-          __ RelocatableConstant(func_index, RelocInfo::WASM_CALL);
-      V<WasmTrustedInstanceData> instance_data =
-          instance_cache_.trusted_instance_data();
-      if (is_tail_call) {
-        BuildWasmMaybeReturnCall(decoder, sig, callee, instance_data, args);
-      } else {
-        BuildWasmCall(decoder, sig, callee, instance_data, args, returns);
+    if (V8_UNLIKELY(validate_inlinees_ == kMustValidate)) {
+      FunctionBodyHints hints;
+      if (ValidateFunctionBody(decoder->zone_, decoder->enabled_,
+                               decoder->module_, decoder->detected_,
+                               inlinee_body, &hints)
+              .failed()) {
+        // At this point we cannot easily raise a compilation error any more.
+        // Since this situation is highly unlikely though, we just ignore this
+        // inlinee, emit a regular call, and move on. The same validation error
+        // will be triggered again when actually compiling the invalid function.
+        V<WordPtr> callee =
+            __ RelocatableConstant(func_index, RelocInfo::WASM_CALL);
+        V<WasmTrustedInstanceData> instance_data =
+            instance_cache_.trusted_instance_data();
+        if (is_tail_call) {
+          BuildWasmMaybeReturnCall(decoder, sig, callee, instance_data, args);
+        } else {
+          BuildWasmCall(decoder, sig, callee, instance_data, args, returns);
+        }
+        return;
       }
-      return;
+      inlinee.set_hints(hints);
     }
 
     BlockPhis fresh_return_phis(decoder->zone_);
@@ -9426,7 +9356,11 @@ class TurboshaftGraphBuildingInterface
         {static_cast<int>(func_index), is_tail_call, call_position});
     inlinee_decoder.interface().set_inlining_id(
         static_cast<uint8_t>(inlining_positions_->size() - 1));
-    inlinee_decoder.interface().set_parent_position(call_position);
+    // Mirror `parent_frame_state_`: an inlined tail call inherits the nearest
+    // non-tail caller's call position so any non-inlined tail call inside it
+    // reports that caller (skipping intermediate tail-called frames).
+    inlinee_decoder.interface().set_parent_position(
+        is_tail_call ? parent_position_ : call_position);
     // Explicitly disable deopts if it has already been disabled for this
     // function.
     if (!deopts_enabled()) {
@@ -9449,9 +9383,16 @@ class TurboshaftGraphBuildingInterface
       inlinee_decoder.interface().set_no_liftoff_inlining_budget(
           no_liftoff_inlining_budget_);
     }
+    OpIndex caller_origin = __ current_operation_origin();
+    DCHECK_EQ(caller_origin,
+              WasmPositionToOpIndex(decoder->position(), inlining_id_));
     inlinee_decoder.Decode();
     // The function was already validated, so decoding cannot fail.
     DCHECK(inlinee_decoder.ok());
+    // Restore the caller's origin so post-inlining operations (exception
+    // forwarding, return phis, subsequent polymorphic checks, and non-inlined
+    // slow paths) are attributed to the caller rather than the inlinee's end.
+    __ SetCurrentOrigin(caller_origin);
 
     DCHECK_IMPLIES(!is_tail_call && inlinee_mode == kInlinedWithCatch,
                    inlinee_return_phis != nullptr);
@@ -9679,7 +9620,8 @@ class TurboshaftGraphBuildingInterface
   // The block where exceptions from this function are caught (passed by the
   // caller).
   TSBlock* return_catch_block_ = nullptr;
-  // The position of the call that is being inlined.
+  // The position of the nearest non-tail call that is being inlined (or
+  // Unknown if in a tail-call chain from the root function).
   SourcePosition parent_position_;
   bool is_inlined_tail_call_ = false;
 

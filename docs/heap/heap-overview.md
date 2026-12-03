@@ -44,7 +44,7 @@ Inside Sandbox (256KB-aligned Page Base)          Outside Sandbox (Trusted C++ H
 1. **`MemoryChunk` (`src/heap/memory-chunk.h`, In-Sandbox)**:
    * Located at offset `0` of the aligned page (`MemoryChunk::FromAddress(a)`).
    * Contains **only two fields**:
-     1. `untrusted_main_thread_flags_` (`MainThreadFlags`): Bitflags queried on hot inline paths (such as `POINTERS_FROM_HERE_ARE_INTERESTING`, `POINTERS_TO_HERE_ARE_INTERESTING`, `IN_WRITABLE_SHARED_SPACE`, `FROM_PAGE`, `TO_PAGE`, `INCREMENTAL_MARKING`, `EVACUATION_CANDIDATE`). Code reading these flags must treat them as **untrusted hints**; corrupting them may never violate memory safety outside the sandbox (for example, page executability `IsExecutableField` is stored only in the trusted `BasePage::flags_`).
+     1. `untrusted_main_thread_flags_` (`MainThreadFlags`): Bitflags queried on hot inline paths (such as `POINTERS_FROM_HERE_ARE_INTERESTING`, `POINTERS_TO_HERE_ARE_INTERESTING`, `IN_WRITABLE_SHARED_SPACE`, `FROM_PAGE`, `TO_PAGE`, `EVACUATION_CANDIDATE`). Code reading these flags must treat them as **untrusted hints**; corrupting them may never violate memory safety outside the sandbox (for example, page executability `IsExecutableField` is stored only in the trusted `BasePage::flags_`).
      2. `metadata_index_` (`uint32_t`, under `V8_ENABLE_SANDBOX`) or `metadata_` (`BasePage*`, when the sandbox is disabled).
    * **Validated Metadata Lookup (`MemoryChunk::Metadata()` in `src/heap/memory-chunk-inl.h`)**:
      * Indexes into `IsolateGroup::current()->metadata_pointer_table()[metadata_index_ & kMetadataPointerTableSizeMask]`.
@@ -73,7 +73,6 @@ V8 partitions the heap into specialized spaces (`AllocationSpace` enum in `src/c
 | :--- | :--- | :--- | :--- |
 | **`SemiSpaceNewSpace`** | `NEW_SPACE` | In-Sandbox (`MainCage`) | Default copying nursery for the [Scavenger](garbage-collection.md), split into two `SemiSpace`s (`to_space_` and `from_space_`). |
 | **`PagedNewSpace`** | `NEW_SPACE` | In-Sandbox (`MainCage`) | Non-copying paged nursery (`PagedSpaceForNewSpace`) used when Minor Mark-Sweep (`--minor-ms`) is enabled. |
-| **`StickySpace`** | `OLD_SPACE` | In-Sandbox (`MainCage`) | Unified young+old paged space (`StickySpace : public OldSpace`) used when `v8_flags.sticky_mark_bits` is enabled. Retains markbits after GC to distinguish old objects (marked) from newly allocated young objects (unmarked). |
 | **`OldSpace`** | `OLD_SPACE` | In-Sandbox (`MainCage`) | Tenured objects that survived young generation GC or were pretenured (`AllocationType::kOld`). Managed by Mark-Sweep-Compact (`MarkCompactCollector`). |
 | **`CodeSpace`** | `CODE_SPACE` | Outside Sandbox (`CodeRange`) | Executable `InstructionStream` objects (`W^X` protected via `RwxMemoryWriteScope`). Note that `Code` metadata objects live in `TrustedSpace`. |
 | **`TrustedSpace`** | `TRUSTED_SPACE` | Outside Sandbox (`TrustedCage`) | Security-sensitive `TrustedObject`s (`BytecodeArray`, `Code`, `ProtectedFixedArray`, `TrustedFixedArray`, `WasmTrustedInstanceData`, etc.). |

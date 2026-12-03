@@ -42,6 +42,8 @@
 #include "include/v8-sandbox.h"
 #include "include/v8-snapshot.h"
 #include "src/api/api-inl.h"
+#include "src/base/memory.h"
+#include "src/base/numerics/safe_conversions.h"
 #include "src/base/platform/platform.h"
 #include "src/base/unique-array.h"
 #include "src/codegen/compilation-cache.h"
@@ -1117,7 +1119,7 @@ TEST_F(UninitializedSerializeTest,
       i::DirectHandle<i::String> obj_handle = Utils::OpenDirectHandle(
           *CompileRun(isolate1, "lo_onebyte_string").As<v8::String>());
       Tagged<String> obj = *obj_handle;
-      CHECK(HeapLayout::InAnyLargeSpace(obj));
+      CHECK(TrustedHeapLayout::InAnyLargeSpace(obj));
     }
     {
       i::DirectHandle<i::String> obj_handle = Utils::OpenDirectHandle(
@@ -1131,7 +1133,7 @@ TEST_F(UninitializedSerializeTest,
           *CompileRun(isolate1, "lo_twobyte_string").As<v8::String>());
       Tagged<String> obj = *obj_handle;
       CHECK(StringShape{obj}.IsTwoByte());
-      CHECK(HeapLayout::InAnyLargeSpace(obj));
+      CHECK(TrustedHeapLayout::InAnyLargeSpace(obj));
     }
   }
   isolate1->Dispose();
@@ -1284,6 +1286,28 @@ TEST_F(UninitializedSerializeTest,
                                     std::make_tuple("z[0]", 48)};
 
   TypedArrayTestHelper(code, expectations);
+}
+
+TEST_F(UninitializedSerializeTest,
+       CustomSnapshotDataBlobWithEmptyOffHeapTypedArray) {
+  // Empty off-heap backing stores are serialized: those of typed arrays over
+  // empty buffers, and those of resizable buffers of length zero.
+  const char* code =
+      "var x = new Uint8Array(new ArrayBuffer(0));"
+      "var r = new ArrayBuffer(0, {maxByteLength: 16});"
+      "var z = new Uint8Array(r);"
+      "var y = new Uint8Array(new ArrayBuffer(4));"
+      "y[0] = 7;";
+  Int32Expectations expectations = {
+      std::make_tuple("x.length", 0), std::make_tuple("x.buffer.byteLength", 0),
+      std::make_tuple("z.length", 0), std::make_tuple("r.maxByteLength", 16),
+      std::make_tuple("y[0]", 7)};
+  const char* code_to_run_after_restore = "r.resize(8); z[7] = 9;";
+  Int32Expectations after_restore_expectations = {
+      std::make_tuple("z.length", 8), std::make_tuple("z[7]", 9)};
+
+  TypedArrayTestHelper(code, expectations, code_to_run_after_restore,
+                       after_restore_expectations);
 }
 
 TEST_F(UninitializedSerializeTest,
@@ -2078,6 +2102,86 @@ TEST_F(SerializeTest, CodeSerializerWithProfiler) {
 
   isolate->SetIsProfiling(false);
   delete cache;
+}
+
+TEST_F(SerializeTest, CodeSerializerSkipsScriptCachedFields) {
+  FlagScope<bool> lazy(&v8_flags.lazy, true);
+  FlagScope<bool> stress_lazy(&v8_flags.stress_lazy, false);
+
+  Isolate* isolate = i_isolate();
+  isolate->compilation_cache()->DisableScriptAndEval();
+
+  v8::HandleScope scope(v8_isolate());
+
+  const char* source = "function inner() {\n  return 42;\n}\ninner();\n";
+  Handle<String> orig_source =
+      isolate->factory()->NewStringFromUtf8(source).ToHandleChecked();
+  Handle<String> copy_source =
+      isolate->factory()->NewStringFromUtf8(source).ToHandleChecked();
+
+  ScriptDetails default_script_details;
+  ScriptCompiler::CompilationDetails details;
+  DirectHandle<SharedFunctionInfo> sfi =
+      Compiler::GetSharedFunctionInfoForScript(
+          isolate, orig_source, default_script_details,
+          v8::ScriptCompiler::kProduceCompileHints,
+          ScriptCompiler::kNoCacheNoReason, NOT_NATIVES_CODE, &details)
+          .ToHandleChecked();
+  DirectHandle<Script> script(Cast<Script>(sfi->script()), isolate);
+  Script::InitLineEnds(isolate, script);
+  ASSERT_TRUE(script->has_line_ends());
+
+  DirectHandle<JSFunction> top_level =
+      Factory::JSFunctionBuilder{isolate, sfi, isolate->native_context()}
+          .Build();
+  DirectHandle<JSObject> global(isolate->context()->global_object(), isolate);
+  DirectHandle<Object> orig_result =
+      Execution::CallScript(isolate, top_level, global,
+                            isolate->factory()->empty_fixed_array())
+          .ToHandleChecked();
+  ASSERT_EQ(42, Cast<Smi>(*orig_result).value());
+  ASSERT_TRUE(IsArrayList(script->compiled_lazy_function_positions()));
+
+  DirectHandle<UnionOf<FixedArray, Smi>> line_ends_before(script->line_ends(),
+                                                          isolate);
+  DirectHandle<UnionOf<ArrayList, Undefined>> compile_hints_before(
+      script->compiled_lazy_function_positions(), isolate);
+
+  std::unique_ptr<ScriptCompiler::CachedData> cached_data(
+      ScriptCompiler::CreateCodeCache(ToApiHandle<UnboundScript>(sfi)));
+  ASSERT_NE(cached_data, nullptr);
+
+  // Serialization must leave cached fields untouched on the live Script.
+  EXPECT_EQ(script->line_ends(), *line_ends_before);
+  EXPECT_EQ(script->compiled_lazy_function_positions(), *compile_hints_before);
+
+  // The serialized payload itself must still omit line_ends and compile hints,
+  // while keeping all surrounding Script fields intact.
+  uint8_t* buffer = NewArray<uint8_t>(cached_data->length);
+  MemCopy(buffer, cached_data->data, cached_data->length);
+  AlignedCachedData aligned_cache(buffer, cached_data->length);
+  aligned_cache.AcquireDataOwnership();
+  DirectHandle<SharedFunctionInfo> deserialized =
+      CompileScript(isolate, copy_source, default_script_details,
+                    &aligned_cache, v8::ScriptCompiler::kConsumeCodeCache);
+  DirectHandle<Script> deserialized_script(Cast<Script>(deserialized->script()),
+                                           isolate);
+  EXPECT_NE(*deserialized_script, *script);
+  if (!isolate->NeedsSourcePositionsAndLineEnds()) {
+    EXPECT_FALSE(deserialized_script->has_line_ends());
+  }
+  EXPECT_TRUE(
+      IsUndefined(deserialized_script->compiled_lazy_function_positions()));
+
+  DirectHandle<JSFunction> deserialized_fun =
+      Factory::JSFunctionBuilder{isolate, deserialized,
+                                 isolate->native_context()}
+          .Build();
+  DirectHandle<Object> deserialized_result =
+      Execution::CallScript(isolate, deserialized_fun, global,
+                            isolate->factory()->empty_fixed_array())
+          .ToHandleChecked();
+  EXPECT_EQ(42, Cast<Smi>(*deserialized_result).value());
 }
 
 void TestCodeSerializerOnePlusOneImpl(Isolate* isolate,
@@ -4490,6 +4594,67 @@ TEST_F(UninitializedSerializeTest, SnapshotCreatorInternalizedExternalString) {
   FreeCurrentEmbeddedBlob();
 }
 
+// A v8::External promoted to read-only space must stay valid after a GC,
+// as well as in other isolates sharing the read-only space.
+TEST_F(UninitializedSerializeTest, SnapshotCreatorReadOnlyExternal) {
+  DisableEmbeddedBlobRefcounting();
+  v8::StartupData blob;
+  {
+    SnapshotCreatorParams testing_params(original_external_references);
+    v8::SnapshotCreator creator(testing_params.create_params);
+    v8::Isolate* isolate = creator.GetIsolate();
+    {
+      v8::HandleScope handle_scope(isolate);
+      v8::Local<v8::Context> context = v8::Context::New(isolate);
+      v8::Context::Scope context_scope(context);
+      v8::Local<v8::External> external =
+          v8::External::New(isolate, &serialized_static_field, kIntPointerTag);
+      v8::Local<v8::FunctionTemplate> callback =
+          v8::FunctionTemplate::New(isolate, SerializedCallback, external);
+      callback->SealAndPrepareForPromotionToReadOnly();
+      v8::Local<v8::Value> function =
+          callback->GetFunction(context).ToLocalChecked();
+      CHECK(context->Global()
+                ->Set(context, v8_str(isolate, "f"), function)
+                .FromJust());
+      creator.SetDefaultContext(context);
+    }
+    blob =
+        creator.CreateBlob(v8::SnapshotCreator::FunctionCodeHandling::kClear);
+  }
+
+  v8::Isolate::CreateParams params;
+  params.snapshot_blob = &blob;
+  params.array_buffer_allocator = array_buffer_allocator();
+  params.external_references = original_external_references;
+  // The first isolate deserializes the read-only space, the second one is
+  // created while the first one is alive and shares it.
+  std::vector<v8::Isolate*> isolates;
+  for (int i = 0; i < 2; i++) {
+    v8::Isolate* isolate = TestSerializer::NewIsolate(params);
+    isolates.push_back(isolate);
+    v8::Isolate::Scope isolate_scope(isolate);
+    v8::HandleScope handle_scope(isolate);
+    v8::Local<v8::Context> context = v8::Context::New(isolate);
+    v8::Context::Scope context_scope(context);
+    // Ensure the v8::External was promoted to RO space.
+    v8::Local<v8::Function> v8_func =
+        CompileRun(isolate, "f").As<v8::Function>();
+    auto func = Cast<i::JSFunction>(Utils::OpenHandle(*v8_func));
+    Tagged<FunctionTemplateInfo> func_temp = func->shared()->api_func_data();
+    CHECK(HeapLayout::InReadOnlySpace(func_temp));
+    Tagged<Object> external = func_temp->callback_data(kAcquireLoad);
+    CHECK(IsJSExternalObject(external));
+    CHECK(HeapLayout::InReadOnlySpace(Cast<HeapObject>(external)));
+    i::InvokeMajorGC(reinterpret_cast<i::Isolate*>(isolate));
+    ExpectInt32(isolate, "f()", 42);
+  }
+  for (v8::Isolate* isolate : isolates) isolate->Dispose();
+
+  delete[] blob.data;
+  FreeCurrentEmbeddedBlob();
+}
+
 TEST_F(UninitializedSerializeTest, SnapshotCreatorShortExternalReferences) {
   DisableEmbeddedBlobRefcounting();
   v8::StartupData blob;
@@ -4829,6 +4994,75 @@ TEST_F(UninitializedSerializeTest, SnapshotCreatorUnknownExternalReferences) {
   v8::StartupData blob =
       creator.CreateBlob(v8::SnapshotCreator::FunctionCodeHandling::kClear);
 
+  delete[] blob.data;
+  FreeCurrentEmbeddedBlob();
+}
+
+TEST_F(UninitializedSerializeTest, SnapshotCreatorRareDataReadOnlyPromotion) {
+  DisableEmbeddedBlobRefcounting();
+  v8::StartupData blob;
+  {
+    SnapshotCreatorParams testing_params(original_external_references);
+    v8::SnapshotCreator creator(testing_params.create_params);
+    v8::Isolate* isolate = creator.GetIsolate();
+    {
+      v8::HandleScope handle_scope(isolate);
+      v8::Local<v8::Context> context = v8::Context::New(isolate);
+      v8::Context::Scope context_scope(context);
+
+      v8::Local<v8::FunctionTemplate> parent =
+          v8::FunctionTemplate::New(isolate);
+      parent->SealAndPrepareForPromotionToReadOnly();
+
+      v8::Local<v8::FunctionTemplate> sealed_child =
+          v8::FunctionTemplate::New(isolate);
+      sealed_child->Inherit(parent);
+      sealed_child->SealAndPrepareForPromotionToReadOnly();
+
+      // The rare data of this template only references read-only objects.
+      v8::Local<v8::FunctionTemplate> unsealed_child =
+          v8::FunctionTemplate::New(isolate);
+      unsealed_child->Inherit(parent);
+
+      CHECK_EQ(0u, creator.AddData(sealed_child));
+      CHECK_EQ(1u, creator.AddData(unsealed_child));
+      creator.SetDefaultContext(context);
+    }
+    blob =
+        creator.CreateBlob(v8::SnapshotCreator::FunctionCodeHandling::kClear);
+  }
+
+  {
+    v8::Isolate::CreateParams params;
+    params.snapshot_blob = &blob;
+    params.array_buffer_allocator = array_buffer_allocator();
+    params.external_references = original_external_references;
+    v8::Isolate* isolate = TestSerializer::NewIsolate(params);
+    {
+      v8::Isolate::Scope isolate_scope(isolate);
+      v8::HandleScope handle_scope(isolate);
+      v8::Local<v8::Context> context = v8::Context::New(isolate);
+      v8::Context::Scope context_scope(context);
+      auto get_template = [isolate](size_t index) {
+        return isolate->GetDataFromSnapshotOnce<v8::FunctionTemplate>(index)
+            .ToLocalChecked();
+      };
+      auto rare_data_in_read_only_space =
+          [](v8::Local<v8::FunctionTemplate> function_template) {
+            return HeapLayout::InReadOnlySpace(
+                Cast<HeapObject>(Utils::OpenDirectHandle(*function_template)
+                                     ->rare_data(kAcquireLoad)));
+          };
+
+      CHECK(rare_data_in_read_only_space(get_template(0)));
+
+      v8::Local<v8::FunctionTemplate> unsealed_child = get_template(1);
+      CHECK(!rare_data_in_read_only_space(unsealed_child));
+      // Creating the instance template writes to the rare data.
+      CHECK(!unsealed_child->InstanceTemplate().IsEmpty());
+    }
+    isolate->Dispose();
+  }
   delete[] blob.data;
   FreeCurrentEmbeddedBlob();
 }
@@ -7487,6 +7721,42 @@ TEST_F(SerializeTest, CodeCacheSha256SourceHash) {
     SerializedCodeData::SourceHash hash_wrapped_a_bc(
         one_byte, wrapped_a_bc, default_origin_options, i_isolate);
     CHECK_NE(hash_wrapped_ab_c, hash_wrapped_a_bc);
+
+    // One-byte and two-byte strings of the same character length are
+    // domain-separated across argument/source boundaries (crbug.com/582260175):
+    // - Input 1: two-byte arg of length 2 (bytes: 61 62 02 00) + one-byte
+    //   source of length 0 (length bytes: 00 00 00 00).
+    // - Input 2: one-byte arg of length 2 (bytes: 61 62) + one-byte source of
+    //   length 2 (length bytes: 02 00 00 00, content: 00 00).
+    Handle<SeqTwoByteString> arg_two_byte =
+        i_isolate->factory()->NewRawTwoByteString(2).ToHandleChecked();
+    {
+      DisallowGarbageCollection no_gc;
+      const uint16_t chars[2] = {0x6261, 0x0002};
+      CopyChars(arg_two_byte->GetChars(no_gc), chars, 2);
+    }
+    Handle<FixedArray> wrapped_two_byte =
+        i_isolate->factory()->NewFixedArray(1);
+    wrapped_two_byte->set(0, *arg_two_byte);
+    Handle<String> empty_source = i_isolate->factory()->empty_string();
+
+    Handle<FixedArray> wrapped_one_byte =
+        i_isolate->factory()->NewFixedArray(1);
+    wrapped_one_byte->set(
+        0, *i_isolate->factory()->NewStringFromAsciiChecked("ab"));
+    Handle<SeqOneByteString> zero_bytes_source =
+        i_isolate->factory()->NewRawOneByteString(2).ToHandleChecked();
+    {
+      DisallowGarbageCollection no_gc;
+      const uint8_t chars[2] = {0x00, 0x00};
+      CopyChars(zero_bytes_source->GetChars(no_gc), chars, 2);
+    }
+
+    SerializedCodeData::SourceHash hash_two_byte_arg(
+        empty_source, wrapped_two_byte, default_origin_options, i_isolate);
+    SerializedCodeData::SourceHash hash_one_byte_arg(
+        zero_bytes_source, wrapped_one_byte, default_origin_options, i_isolate);
+    CHECK_NE(hash_two_byte_arg, hash_one_byte_arg);
   }
 
   // 2. End-to-end code cache serialization and rejection on same-length source
@@ -7651,6 +7921,37 @@ TEST_F(UninitializedSerializeTest, SnapshotCreatorAnonClassWithKeep) {
       creator.CreateBlob(v8::SnapshotCreator::FunctionCodeHandling::kKeep);
 
   delete[] blob.data;
+}
+
+TEST_F(UninitializedSerializeTest,
+       SnapshotCreatorInterpretedFramesNativeStack) {
+  // Death tests re-run the test in a new process; skip abort() there.
+  i::v8_flags.hard_abort.Set(true);
+  FlagScope<bool> interpreted_frames_native_stack(
+      &i::v8_flags.interpreted_frames_native_stack, true);
+  SnapshotCreatorParams testing_params;
+  v8::SnapshotCreator creator(testing_params.create_params);
+  v8::Isolate* isolate = creator.GetIsolate();
+  // With a code event listener, each compiled function gets its own copy of
+  // the interpreter entry trampoline.
+  isolate->SetJitCodeEventHandler(v8::kJitCodeEventDefault,
+                                  [](const v8::JitCodeEvent*) {});
+  {
+    v8::HandleScope handle_scope(isolate);
+    v8::Local<v8::Context> context = v8::Context::New(isolate);
+    v8::Context::Scope context_scope(context);
+    CompileRun(isolate, "function f() { return 1; } f();");
+    creator.SetDefaultContext(context);
+  }
+#if !defined(DEBUG) && defined(OFFICIAL_BUILD)
+  constexpr const char* kExpectedDeathMessage = "";
+#else
+  constexpr const char* kExpectedDeathMessage =
+      "copies of the interpreter entry trampoline";
+#endif
+  ASSERT_DEATH_IF_SUPPORTED(
+      creator.CreateBlob(v8::SnapshotCreator::FunctionCodeHandling::kKeep),
+      kExpectedDeathMessage);
 }
 
 TEST_F(UninitializedSerializeTest,
@@ -8030,6 +8331,120 @@ TEST_F(UninitializedSerializeTest, SerializeWeakRootArrayConstantsLeak) {
   }
   delete[] blob.data;
   FreeCurrentEmbeddedBlob();
+}
+
+TEST_F(SerializeTest, DeserializeProtectedPointerFromStartupObjectCache) {
+  struct SnapshotBytecodes : public SerializerDeserializer {
+    using SerializerDeserializer::FixedRawDataWithSize;
+    using SerializerDeserializer::kInitializeSelfTrustedPointer;
+    using SerializerDeserializer::kNop;
+    using SerializerDeserializer::kProtectedPointerPrefix;
+    using SerializerDeserializer::kRootArray;
+    using SerializerDeserializer::kStartupObjectCache;
+    using SerializerDeserializer::kSynchronize;
+    using SerializerDeserializer::NewObject;
+  };
+
+  auto pad = [](SnapshotByteSink* sink) {
+    for (int i = 0; i < 3; i++) sink->Put(SnapshotBytecodes::kNop, "padding");
+    while (!IsAligned(sink->Position(), kPointerAlignment)) {
+      sink->Put(SnapshotBytecodes::kNop, "padding");
+    }
+  };
+
+  HandleScope scope(i_isolate());
+  DirectHandle<Context> default_context =
+      v8::Utils::OpenDirectHandle(*v8_context());
+  v8::Local<v8::Value> fun_val = CompileRun(
+      v8_isolate(),
+      "(function() { function f() { return 1; } f(); return f; })()");
+  DirectHandle<JSFunction> fun =
+      Cast<JSFunction>(v8::Utils::OpenDirectHandle(*fun_val));
+  DirectHandle<BytecodeArray> bytecode =
+      i_isolate()->factory()->CopyBytecodeArray(direct_handle(
+          fun->shared()->GetBytecodeArray(i_isolate()), i_isolate()));
+
+  std::vector<Tagged<Object>>* cache = i_isolate()->startup_object_cache();
+  CHECK(!cache->empty());
+  Tagged<Object> undefined = ReadOnlyRoots(i_isolate()).undefined_value();
+  CHECK(cache->back().SafeEquals(undefined));
+  uint32_t context_idx = base::checked_cast<uint32_t>(cache->size() - 1);
+  uint32_t bytecode_idx = context_idx + 1;
+  (*cache)[context_idx] = *default_context;
+  cache->push_back(*bytecode);
+  cache->push_back(undefined);
+
+  SnapshotByteSink untrusted;
+  untrusted.Put(SnapshotBytecodes::kStartupObjectCache, "context");
+  untrusted.PutUint30(context_idx, "context_idx");
+  untrusted.Put(SnapshotBytecodes::kSynchronize, "end_deferred");
+  untrusted.Put(SnapshotBytecodes::kSynchronize, "end_untrusted");
+  pad(&untrusted);
+
+  uint8_t zero_slot[kTaggedSize] = {};
+  SnapshotByteSink trusted;
+  trusted.PutUint30(0, "external_ref_count");
+  trusted.Put(SnapshotBytecodes::NewObject::Encode(SnapshotSpace::kTrusted),
+              "InterpreterData");
+  trusted.Put(SnapshotBytecodes::kRootArray, "InterpreterDataMap");
+  trusted.PutUint30(static_cast<uint32_t>(RootIndex::kInterpreterDataMap),
+                    "map");
+#ifdef V8_ENABLE_SANDBOX
+  trusted.Put(SnapshotBytecodes::kInitializeSelfTrustedPointer, "self");
+#endif
+  trusted.Put(SnapshotBytecodes::kProtectedPointerPrefix, "protected");
+  trusted.Put(SnapshotBytecodes::kStartupObjectCache, "bytecode");
+  trusted.PutUint30(bytecode_idx, "bytecode_idx");
+  trusted.Put(SnapshotBytecodes::FixedRawDataWithSize::Encode(1), "trampoline");
+  trusted.PutRaw(zero_slot, sizeof(zero_slot), "trampoline");
+  trusted.Put(SnapshotBytecodes::kSynchronize, "end_trusted");
+  pad(&trusted);
+
+  constexpr uint32_t kHeaderSize =
+      SnapshotData::kTrustedPayloadLengthOffset + kUInt32Size;
+  uint32_t trusted_len = base::checked_cast<uint32_t>(trusted.data()->size());
+  uint32_t payload_len =
+      trusted_len + base::checked_cast<uint32_t>(untrusted.data()->size());
+  std::vector<uint8_t> bytes(kHeaderSize + payload_len);
+  auto set_u32 = [&](uint32_t off, uint32_t val) {
+    base::WriteLittleEndianValue<uint32_t>(
+        reinterpret_cast<Address>(bytes.data() + off), val);
+  };
+  set_u32(SnapshotData::kMagicNumberOffset, SnapshotData::kMagicNumber);
+  set_u32(SnapshotData::kPayloadLengthOffset, payload_len);
+  set_u32(SnapshotData::kTrustedPayloadLengthOffset, trusted_len);
+  std::copy(trusted.data()->begin(), trusted.data()->end(),
+            bytes.begin() + kHeaderSize);
+  std::copy(untrusted.data()->begin(), untrusted.data()->end(),
+            bytes.begin() + kHeaderSize + trusted_len);
+
+  SnapshotData snapshot(base::VectorOf(bytes));
+  DirectHandle<JSGlobalProxy> global_proxy =
+      i_isolate()->factory()->NewUninitializedJSGlobalProxy(
+          JSGlobalProxy::SizeWithEmbedderFields(0));
+  DirectHandle<Context> result =
+      ContextDeserializer::DeserializeContext(
+          i_isolate(), &snapshot, 0, false, global_proxy,
+          DeserializeEmbedderFieldsCallback())
+          .ToHandleChecked();
+  CHECK_EQ(*result, *default_context);
+
+  cache->resize(context_idx + 1);
+  (*cache)[context_idx] = undefined;
+
+  HeapObjectIterator it(i_isolate()->heap());
+  DisallowGarbageCollection no_gc;
+  bool found = false;
+  for (Tagged<HeapObject> obj = it.Next(); !obj.is_null(); obj = it.Next()) {
+    if (!IsInterpreterData(obj)) continue;
+    Tagged<InterpreterData> data = TrustedCast<InterpreterData>(obj);
+    if (data->bytecode_array() == *bytecode) {
+      CHECK(!data->has_interpreter_trampoline());
+      found = true;
+      break;
+    }
+  }
+  CHECK(found);
 }
 
 }  // namespace serialize_unittest

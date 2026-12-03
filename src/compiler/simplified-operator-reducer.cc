@@ -31,7 +31,11 @@ Decision DecideObjectIsSmi(Node* const input) {
   }
   if (m.IsAllocate()) return Decision::kFalse;
   if (m.IsChangeBitToTagged()) return Decision::kFalse;
+  if (m.IsChangeFloat64OrUndefinedToTagged()) return Decision::kFalse;
+  if (m.IsChangeFloat64ToTaggedPointer()) return Decision::kFalse;
+  if (m.IsChangeTaggedToTaggedPointer()) return Decision::kFalse;
   if (m.IsChangeInt31ToTaggedSigned()) return Decision::kTrue;
+  if (m.IsChangeTaggedToTaggedSigned()) return Decision::kTrue;
   if (m.IsHeapConstant()) return Decision::kFalse;
   return Decision::kUnknown;
 }
@@ -76,9 +80,7 @@ Reduction SimplifiedOperatorReducer::Reduce(Node* node) {
     case IrOpcode::kChangeTaggedToBit: {
       HeapObjectMatcher m(node->InputAt(0));
       if (m.HasResolvedValue()) {
-        std::optional<bool> maybe_result =
-            m.Ref(broker()).TryGetBooleanValue(broker());
-        if (maybe_result.has_value()) return ReplaceInt32(*maybe_result);
+        return ReplaceInt32(m.Is(factory()->true_value()));
       }
       if (m.IsChangeBitToTagged()) return Replace(m.InputAt(0));
       break;
@@ -86,7 +88,6 @@ Reduction SimplifiedOperatorReducer::Reduce(Node* node) {
     case IrOpcode::kChangeFloat64ToTagged: {
       Float64Matcher m(node->InputAt(0));
       if (m.HasResolvedValue()) return ReplaceNumber(m.ResolvedValue());
-      if (m.IsChangeTaggedToFloat64()) return Replace(m.node()->InputAt(0));
       break;
     }
     case IrOpcode::kChangeFloat64OrUndefinedToTagged: {
@@ -234,6 +235,13 @@ Reduction SimplifiedOperatorReducer::Reduce(Node* node) {
           IrOpcode::kConvertTaggedHoleToUndefined) {
         node->ReplaceInput(0, node->InputAt(0)->InputAt(0));
         return Changed(node);
+      }
+      break;
+    }
+    case IrOpcode::kChangeTaggedToTaggedPointer: {
+      Node* const input = node->InputAt(0);
+      if (DecideObjectIsSmi(input) == Decision::kFalse) {
+        return Replace(input);
       }
       break;
     }

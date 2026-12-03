@@ -4,7 +4,7 @@
 
 #include "src/heap/heap-write-barrier.h"
 
-#include "src/common/thread-local-storage.h"
+#include "src/execution/local-isolate.h"
 #include "src/heap/cppgc-js/cpp-heap.h"
 #include "src/heap/heap-layout-inl.h"
 #include "src/heap/heap-write-barrier-inl.h"
@@ -23,29 +23,6 @@ namespace v8::internal {
 
 class DescriptorArray;
 
-namespace {
-__attribute__((tls_model(V8_TLS_MODEL))) thread_local MarkingBarrier*
-    current_marking_barrier V8_CONSTINIT = nullptr;
-}  // namespace
-
-MarkingBarrier* WriteBarrier::CurrentMarkingBarrier(
-    Tagged<HeapObject> verification_candidate) {
-  MarkingBarrier* marking_barrier = current_marking_barrier;
-#if DEBUG
-  if (marking_barrier) {
-    LocalHeap* local_heap = LocalHeap::Current();
-    DCHECK_EQ(marking_barrier, local_heap->marking_barrier());
-  }
-#endif  // DEBUG
-  return marking_barrier;
-}
-
-MarkingBarrier* WriteBarrier::SetForThread(MarkingBarrier* marking_barrier) {
-  MarkingBarrier* existing = current_marking_barrier;
-  current_marking_barrier = marking_barrier;
-  return existing;
-}
-
 template V8_EXPORT_PRIVATE void WriteBarrier::MarkingSlow<RecordYoungSlot::kNo>(
     Tagged<HeapObject> host, HeapObjectSlot slot, Tagged<HeapObject> value);
 template V8_EXPORT_PRIVATE void
@@ -56,7 +33,8 @@ WriteBarrier::MarkingSlow<RecordYoungSlot::kYes>(Tagged<HeapObject> host,
 template <RecordYoungSlot kRecordYoung>
 void WriteBarrier::MarkingSlow(Tagged<HeapObject> host, HeapObjectSlot slot,
                                Tagged<HeapObject> value) {
-  MarkingSlow<kRecordYoung>(CurrentMarkingBarrier(host), host, slot, value);
+  MarkingSlow<kRecordYoung>(LocalHeap::Current()->marking_barrier(), host, slot,
+                            value);
 }
 
 template <RecordYoungSlot kRecordYoung>
@@ -70,14 +48,19 @@ void WriteBarrier::MarkingSlow(MarkingBarrier* marking_barrier,
 }
 
 // static
-void WriteBarrier::MarkingSlowFromCode(Tagged<HeapObject> host,
+void WriteBarrier::MarkingSlowFromCode(Isolate* isolate,
+                                       Tagged<HeapObject> host,
                                        MaybeObjectSlot slot,
                                        Tagged<MaybeObject> value) {
-  // Although generated code filters out Smis before calling the write barrier,
-  // `MarkingFromCode` and `SharedMarkingFromCode` reload `*slot` from memory,
-  // which may have been concurrently overwritten with a Smi on shared objects.
+  // Although generated code filters out Smis and read-only objects before
+  // calling the write barrier, `MarkingFromCode` and `SharedMarkingFromCode`
+  // reload `*slot` from memory, which may have been concurrently overwritten
+  // on shared objects.
   Tagged<HeapObject> value_heap_object;
   if (!value.GetHeapObject(&value_heap_object)) {
+    return;
+  }
+  if (HeapLayout::InReadOnlySpace(value_heap_object)) {
     return;
   }
   // This barrier is called from generated code.
@@ -85,13 +68,14 @@ void WriteBarrier::MarkingSlowFromCode(Tagged<HeapObject> host,
   // all stores of InstructionStream values in C++ must be handled by
   // CombinedWriteBarrierInternal().
   DCHECK(!TrustedHeapLayout::InCodeSpace(value_heap_object));
-  MarkingSlow(host, HeapObjectSlot(slot), value_heap_object);
+  MarkingSlow(isolate->main_thread_local_heap()->marking_barrier(), host,
+              HeapObjectSlot(slot), value_heap_object);
 }
 
 // static
-void WriteBarrier::MarkingSlowFromTracedHandle(Tagged<HeapObject> value) {
-  MarkingBarrier* marking_barrier = CurrentMarkingBarrier(value);
-  marking_barrier->WriteWithoutHost(value);
+void WriteBarrier::MarkingSlowFromTracedHandle(Isolate* isolate,
+                                               Tagged<HeapObject> value) {
+  isolate->main_thread_local_heap()->marking_barrier()->WriteWithoutHost(value);
 }
 
 // This is currently a combined barrier for marking both the CppHeapPointerTable
@@ -104,8 +88,7 @@ void WriteBarrier::MarkingSlowFromCppHeapWrappable(
   DCHECK(heap->cpp_heap());
 
 #ifdef V8_COMPRESS_POINTERS
-  MarkingBarrier* marking_barrier = CurrentMarkingBarrier(host);
-  IsolateForPointerCompression isolate(marking_barrier->heap()->isolate());
+  IsolateForPointerCompression isolate(heap->isolate());
 
   CppHeapPointerTable& table = isolate.GetCppHeapPointerTable();
   CppHeapPointerTable::Space* space = isolate.GetCppHeapPointerTableSpace();
@@ -119,28 +102,21 @@ void WriteBarrier::MarkingSlowFromCppHeapWrappable(
 #endif  // V8_COMPRESS_POINTERS
 
   if (object) {
-    CppHeap::From(heap->cpp_heap())->WriteBarrier(object);
+    heap->cpp_heap()->WriteBarrier(object);
   }
 }
 
 // static
 void WriteBarrier::GenerationalBarrierForCppHeapPointerSlow(
     Heap* heap, Tagged<CppHeapPointerWrapperObjectT> host, void* value) {
-  auto* cpp_heap = heap->cpp_heap();
-  v8::internal::CppHeap::From(cpp_heap)->RememberCrossHeapReferenceIfNeeded(
-      host, value);
+  heap->cpp_heap()->RememberCrossHeapReferenceIfNeeded(host, value);
 }
 
 void WriteBarrier::MarkingSlow(Tagged<InstructionStream> host,
                                RelocInfo* reloc_info,
                                Tagged<HeapObject> value) {
-  // The inlined fast path only checks `IsAnyMarking()` to stay compact. Filter
-  // out cases where local marking is not active (e.g. shared-only marking on a
-  // worker isolate).
-  MarkingBarrier* marking_barrier = CurrentMarkingBarrier(host);
-  if (!marking_barrier || !marking_barrier->is_activated()) [[unlikely]] {
-    return;
-  }
+  MarkingBarrier* marking_barrier = LocalHeap::Current()->marking_barrier();
+  DCHECK(marking_barrier->is_activated());
   marking_barrier->Write(host, reloc_info, value);
 }
 
@@ -178,33 +154,28 @@ void WriteBarrier::SharedSlow(Tagged<TrustedObject> host,
   }
 }
 
-void WriteBarrier::MarkingSlow(Tagged<JSArrayBuffer> host,
+void WriteBarrier::MarkingSlow(Isolate* isolate, Tagged<JSArrayBuffer> host,
                                ArrayBufferExtension* extension) {
-  MarkingBarrier* marking_barrier = CurrentMarkingBarrier(host);
-  if (!marking_barrier) [[unlikely]] {
-    return;
-  }
-  marking_barrier->Write(host, extension);
+  isolate->main_thread_local_heap()->marking_barrier()->Write(host, extension);
 }
 
-void WriteBarrier::MarkingSlow(Tagged<HeapObject> host,
+void WriteBarrier::MarkingSlow(Isolate* isolate, Tagged<HeapObject> host,
                                ExternalPointerSlot slot,
                                ExternalPointerHandle handle) {
 #ifdef V8_COMPRESS_POINTERS
   DCHECK_EQ(handle, slot.Relaxed_LoadHandle());
 
-  MarkingBarrier* marking_barrier = CurrentMarkingBarrier(host);
-  if (!marking_barrier) [[unlikely]] {
-    return;
-  }
-
-  Isolate* isolate = marking_barrier->heap()->isolate();
-  if (IsSharedExternalPointerType(slot.tag_range())) {
-    if (marking_barrier->is_not_major() &&
-        !isolate->isolate_data()->is_shared_marking()) {
+  const bool is_shared_external_pointer =
+      IsSharedExternalPointerType(slot.tag_range());
+  if (is_shared_external_pointer) [[unlikely]] {
+    if (!isolate->owns_shareable_data() &&
+        !HeapLayout::InWritableSharedSpace(host)) {
       return;
     }
-  } else if (!marking_barrier->is_activated()) {
+    if (!IsMajorOrSharedMarking(isolate)) {
+      return;
+    }
+  } else if (!IsLocalMarking(isolate)) {
     return;
   }
 
@@ -216,60 +187,65 @@ void WriteBarrier::MarkingSlow(Tagged<HeapObject> host,
                                                               host.address());
   DCHECK(!space->is_internal_read_only_space());
 
-  table.Mark(space, handle, slot.address(), slot.tag_range());
-
-  if (marking_barrier->is_minor() && HeapLayout::InYoungGeneration(host)) {
+  if (!is_shared_external_pointer && IsMinorMarking(isolate)) {
+    // MinorMS only sweeps young_external_pointer_space, so avoid leaving stale
+    // mark bits in old_external_pointer_space. Rely on `space` (derived from
+    // trusted page metadata) rather than untrusted chunk flags.
+    if (space != isolate->heap()->young_external_pointer_space()) {
+      return;
+    }
+    table.Mark(space, handle, slot.address(), slot.tag_range());
     MutablePage* host_page = MutablePage::FromHeapObject(isolate, host);
     RememberedSet<SURVIVOR_TO_EXTERNAL_POINTER>::Insert<AccessMode::ATOMIC>(
         host_page, host_page->Offset(slot.address()));
+    return;
   }
+
+  table.Mark(space, handle, slot.address(), slot.tag_range());
 #else
   UNREACHABLE();
 #endif  // V8_COMPRESS_POINTERS
 }
 
-void WriteBarrier::MarkingSlow(Tagged<HeapObject> host,
+void WriteBarrier::MarkingSlow(Isolate* isolate, Tagged<HeapObject> host,
                                TrustedPointerSlot slot) {
-  MarkingBarrier* marking_barrier = CurrentMarkingBarrier(host);
-  marking_barrier->Write(host, slot);
-}
-
-void WriteBarrier::MarkingSlow(Tagged<TrustedObject> host,
-                               ProtectedPointerSlot slot,
-                               Tagged<TrustedObject> value) {
-  // The inlined fast path only checks `IsAnyMarking()` to stay compact. Filter
-  // out minor marking and cases where major/shared marking does not apply to
-  // `host`.
-  MarkingBarrier* marking_barrier = CurrentMarkingBarrier(host);
-  if (!marking_barrier) [[unlikely]] {
-    return;
-  }
-
-  Isolate* isolate = marking_barrier->heap()->isolate();
-  if (HeapLayout::InWritableSharedSpace(host)) {
-    if (!isolate->isolate_data()->is_shared_marking()) {
+  if (TrustedHeapLayout::InWritableSharedSpace(isolate, host)) {
+    if (!IsSharedMarking(isolate)) {
       return;
     }
-  } else if (marking_barrier->is_not_major()) {
+  } else if (!IsMajorMarking(isolate)) {
     return;
   }
 
+  MarkingBarrier* marking_barrier = LocalHeap::Current()->marking_barrier();
+  DCHECK_EQ(isolate, marking_barrier->heap()->isolate());
+  DCHECK(!marking_barrier->is_not_major() || marking_barrier->is_shared());
+  marking_barrier->Write(isolate, host, slot);
+}
+
+void WriteBarrier::MarkingSlow(Isolate* isolate, Tagged<TrustedObject> host,
+                               ProtectedPointerSlot slot,
+                               Tagged<TrustedObject> value) {
+  if (TrustedHeapLayout::InWritableSharedSpace(isolate, host)) {
+    if (!IsSharedMarking(isolate)) {
+      return;
+    }
+  } else if (!IsMajorMarking(isolate)) {
+    return;
+  }
+
+  MarkingBarrier* marking_barrier = LocalHeap::Current()->marking_barrier();
+  DCHECK_EQ(isolate, marking_barrier->heap()->isolate());
   marking_barrier->Write(host, slot, value);
 }
 
-void WriteBarrier::MarkingSlow(Tagged<HeapObject> host,
+void WriteBarrier::MarkingSlow(Isolate* isolate, Tagged<HeapObject> host,
                                JSDispatchHandle handle) {
-  MarkingBarrier* marking_barrier = CurrentMarkingBarrier(host);
-
-  // The JSDispatchTable is only marked during major GC so we can skip the
-  // barrier if we're only doing a minor GC.
-  // This is mostly an optimization, but it does help avoid scenarios where a
-  // minor GC marking barrier marks a table entry as alive but not the Code
-  // object contained in it (because it's not a young-gen object).
-  if (marking_barrier->is_minor()) return;
+  MarkingBarrier* marking_barrier = LocalHeap::Current()->marking_barrier();
+  DCHECK_EQ(isolate, marking_barrier->heap()->isolate());
+  DCHECK(!marking_barrier->is_not_major());
 
   // Mark both the table entry and its content.
-  Isolate* isolate = Isolate::Current();
   JSDispatchTable& jdt = isolate->js_dispatch_table();
 #ifdef DEBUG
   Heap* heap = isolate->heap();
@@ -289,10 +265,10 @@ int WriteBarrier::MarkingFromCode(Isolate* isolate, Address raw_host,
                                   Address raw_slot) {
   Tagged<HeapObject> host = Cast<HeapObject>(Tagged<Object>(raw_host));
   MaybeObjectSlot slot(raw_slot);
-  Address value = (*slot).ptr();
+  Address value = slot.Relaxed_Load().ptr();
 
 #ifdef V8_MAP_PACKING
-  if (slot.address() == host.address()) {
+  if (slot.address() == host.address() && MapWord::IsPacked(value)) {
     // Clear metadata bits and fix object tag.
     value = (value & ~Internals::kMapWordMetadataMask &
              ~Internals::kMapWordXorMask) |
@@ -307,19 +283,21 @@ int WriteBarrier::MarkingFromCode(Isolate* isolate, Address raw_host,
   // We will only reach local objects here while incremental marking in the
   // current isolate is enabled. However, we might still reach objects in the
   // shared space but only from the shared space isolate (= the main isolate).
-  MarkingBarrier* barrier = CurrentMarkingBarrier(host);
-  DCHECK_EQ(barrier->heap()->isolate(), isolate);
+  MarkingBarrier* barrier =
+      isolate->main_thread_local_heap()->marking_barrier();
+  DCHECK_EQ(barrier, LocalHeap::Current()->marking_barrier());
   DCHECK_IMPLIES(HeapLayout::InWritableSharedSpace(host),
-                 barrier->heap()->isolate()->is_shared_space_isolate());
+                 isolate->is_shared_space_isolate());
   barrier->AssertMarkingIsActivated();
 #endif  // DEBUG
 
-  MarkingSlowFromCode(host, slot, Tagged<MaybeObject>(value));
+  MarkingSlowFromCode(isolate, host, slot, Tagged<MaybeObject>(value));
   // Called by WriteBarrierCodeStubAssembler, which doesn't accept void type
   return 0;
 }
 
-int WriteBarrier::TrustedPointerMarkingFromCode(Address raw_host,
+int WriteBarrier::TrustedPointerMarkingFromCode(Isolate* isolate,
+                                                Address raw_host,
                                                 Address raw_slot,
                                                 Address raw_tag) {
   Tagged<HeapObject> host = Cast<HeapObject>(Tagged<Object>(raw_host));
@@ -329,13 +307,14 @@ int WriteBarrier::TrustedPointerMarkingFromCode(Address raw_host,
 
 #if DEBUG
   DCHECK(!HeapLayout::InWritableSharedSpace(host));
-  MarkingBarrier* barrier = CurrentMarkingBarrier(host);
-  DCHECK(barrier->heap()->isolate()->isolate_data()->is_marking());
-
-  DCHECK(IsExposedTrustedObject(slot.load(barrier->heap()->isolate())));
+  DCHECK(IsMajorMarking(isolate));
+  DCHECK_EQ(isolate->main_thread_local_heap()->marking_barrier(),
+            LocalHeap::Current()->marking_barrier());
+  DCHECK(IsExposedTrustedObject(slot.load(isolate)));
 #endif
 
-  Marking(host, slot);
+  isolate->main_thread_local_heap()->marking_barrier()->Write(isolate, host,
+                                                              slot);
   // Called by WriteBarrierCodeStubAssembler, which doesn't accept void type
   return 0;
 }
@@ -344,8 +323,16 @@ int WriteBarrier::SharedMarkingFromCode(Isolate* isolate, Address raw_host,
                                         Address raw_slot) {
   Tagged<HeapObject> host = Cast<HeapObject>(Tagged<Object>(raw_host));
   MaybeObjectSlot slot(raw_slot);
-  Address raw_value = (*slot).ptr();
-  Tagged<MaybeObject> value(raw_value);
+  Address value = slot.Relaxed_Load().ptr();
+
+#ifdef V8_MAP_PACKING
+  if (slot.address() == host.address() && MapWord::IsPacked(value)) {
+    // Clear metadata bits and fix object tag.
+    value = (value & ~Internals::kMapWordMetadataMask &
+             ~Internals::kMapWordXorMask) |
+            (uint64_t)kHeapObjectTag;
+  }
+#endif
 
   DCHECK(HeapLayout::InWritableSharedSpace(host));
   // The shared marking barrier will only be reached from client isolates (=
@@ -359,12 +346,13 @@ int WriteBarrier::SharedMarkingFromCode(Isolate* isolate, Address raw_host,
   Heap* shared_heap = isolate->shared_space_isolate()->heap();
   DCHECK(shared_heap->incremental_marking()->IsMajorMarking());
 
-  MarkingBarrier* barrier = CurrentMarkingBarrier(host);
-  DCHECK_EQ(barrier->heap()->isolate(), isolate);
+  MarkingBarrier* barrier =
+      isolate->main_thread_local_heap()->marking_barrier();
+  DCHECK_EQ(barrier, LocalHeap::Current()->marking_barrier());
   barrier->AssertSharedMarkingIsActivated();
 #endif  // DEBUG
 
-  MarkingSlowFromCode(host, slot, Tagged<MaybeObject>(value));
+  MarkingSlowFromCode(isolate, host, slot, Tagged<MaybeObject>(value));
 
   // Called by WriteBarrierCodeStubAssembler, which doesn't accept void type
   return 0;
@@ -388,33 +376,11 @@ int WriteBarrier::SharedFromCode(Isolate* isolate, Address raw_host,
 bool WriteBarrier::PageFlagsAreConsistent(Tagged<HeapObject> object) {
   BasePage* metadata = BasePage::FromHeapObject(Isolate::Current(), object);
   MemoryChunk* chunk = MemoryChunk::FromHeapObject(object);
+  AllocationSpace identity = metadata->owner()->identity();
 
-  if (!v8_flags.sticky_mark_bits) {
-    AllocationSpace identity = metadata->owner()->identity();
-
-    // Generation consistency.
-    CHECK_EQ(identity == NEW_SPACE || identity == NEW_LO_SPACE,
-             chunk->InYoungGeneration());
-  }
-
-  // Marking consistency.
-  if (metadata->IsWritable()) {
-    // RO_SPACE can be shared between heaps, so we can't use RO_SPACE objects to
-    // find a heap. The exception is when the ReadOnlySpace is writeable, during
-    // bootstrapping, so explicitly allow this case.
-    Heap* heap = Heap::FromWritableHeapObject(object);
-    if (chunk->InWritableSharedSpace()) {
-      // The marking bit is not set for chunks in shared spaces during MinorMS
-      // concurrent marking.
-      CHECK_EQ(chunk->IsMarking(),
-               heap->incremental_marking()->IsMajorMarking());
-    } else {
-      CHECK_EQ(chunk->IsMarking(), heap->incremental_marking()->IsMarking());
-    }
-  } else {
-    // Non-writable RO_SPACE must never have marking flag set.
-    CHECK(!chunk->IsMarking());
-  }
+  // Generation consistency.
+  CHECK_EQ(identity == NEW_SPACE || identity == NEW_LO_SPACE,
+           chunk->InYoungGeneration());
   return true;
 }
 
@@ -433,11 +399,19 @@ void WriteBarrier::GenerationalBarrierForCodeSlow(
 
 // static
 void WriteBarrier::CombinedGenerationalAndSharedEphemeronBarrierSlow(
-    Tagged<EphemeronHashTable> table, Address slot, Tagged<HeapObject> value) {
+    LocalIsolate* isolate, Tagged<EphemeronHashTable> table, Address slot,
+    Tagged<HeapObject> value) {
+  CombinedGenerationalAndSharedEphemeronBarrierSlow(
+      isolate->heap()->heap()->isolate(), table, slot, value);
+}
+
+// static
+void WriteBarrier::CombinedGenerationalAndSharedEphemeronBarrierSlow(
+    Isolate* isolate, Tagged<EphemeronHashTable> table, Address slot,
+    Tagged<HeapObject> value) {
   SLOW_DCHECK_IMPLIES(
       kUninterestingPagesCanBeSkipped,
       MemoryChunk::FromHeapObject(table)->PointersFromHereAreInteresting());
-  Isolate* isolate = Isolate::Current();
   if (HeapLayout::InYoungGeneration(value)) {
     MutablePage* table_chunk = MutablePage::FromHeapObject(isolate, table);
     table_chunk->heap()->ephemeron_remembered_set()->RecordEphemeronKeyWrite(
@@ -447,13 +421,6 @@ void WriteBarrier::CombinedGenerationalAndSharedEphemeronBarrierSlow(
     DCHECK(!HeapLayout::InWritableSharedSpace(table));
     SharedHeapBarrierSlow(isolate, table, slot);
   }
-}
-
-// static
-void WriteBarrier::CombinedGenerationalAndSharedBarrierSlow(
-    Tagged<HeapObject> object, Address slot, Tagged<HeapObject> value) {
-  CombinedGenerationalAndSharedBarrierSlow(LocalHeap::Current(), object, slot,
-                                           value);
 }
 
 // static
@@ -548,23 +515,24 @@ void ForRangeImpl(Heap* heap, MemoryChunk* source_chunk,
       kPageMask;
 
   if (kModeMask & kDoMarking) {
-    marking_barrier = WriteBarrier::CurrentMarkingBarrier(object);
+    marking_barrier = heap->main_thread_local_heap()->marking_barrier();
+    DCHECK_EQ(marking_barrier, LocalHeap::Current()->marking_barrier());
   }
 
   MutablePage* source_page_metadata =
-      SbxCast<MutablePage>(source_chunk->Metadata());
+      SbxCast<MutablePage>(source_chunk->Metadata(heap->isolate()));
 
   for (TSlot slot = start_slot; slot < end_slot; ++slot) {
     // If we *only* need the generational or shared WB, we can skip objects
     // residing on uninteresting pages.
     Tagged_t compressed_page;
     if (kModeMask == kDoGenerationalOrShared) {
-      Tagged_t tagged_value = *slot.location();
+      Tagged_t tagged_value = slot.Relaxed_Load_Raw();
       if (HAS_SMI_TAG(tagged_value)) continue;
       compressed_page = tagged_value & kPageMask;
       if (compressed_page == cached_uninteresting_page) {
 #if DEBUG
-        typename TSlot::TObject value = *slot;
+        typename TSlot::TObject value = slot.Relaxed_Load();
         Tagged<HeapObject> value_heap_object;
         if (value.GetHeapObject(&value_heap_object)) {
           CHECK(!HeapLayout::InYoungGeneration(value_heap_object));
@@ -576,7 +544,7 @@ void ForRangeImpl(Heap* heap, MemoryChunk* source_chunk,
       // Fall through to decompressing the pointer and fetching its actual
       // page header flags.
     }
-    typename TSlot::TObject value = *slot;
+    typename TSlot::TObject value = slot.Relaxed_Load();
     Tagged<HeapObject> value_heap_object;
     if (!value.GetHeapObject(&value_heap_object)) continue;
 

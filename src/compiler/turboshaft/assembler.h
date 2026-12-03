@@ -35,6 +35,7 @@
 #include "src/compiler/common-operator.h"
 #include "src/compiler/globals.h"
 #include "src/compiler/js-heap-broker.h"
+#include "src/compiler/linkage.h"
 #include "src/compiler/simplified-operator.h"
 #include "src/compiler/turboshaft/access-builder.h"
 #include "src/compiler/turboshaft/builtin-call-descriptors.h"
@@ -66,7 +67,9 @@
 #include "src/objects/scope-info.h"
 #include "src/objects/swiss-name-dictionary.h"
 #include "src/objects/tagged.h"
+#include "src/objects/trusted-object.h"
 #include "src/objects/turbofan-types.h"
+#include "src/sandbox/trusted-pointer.h"
 #include "src/utils/ostreams.h"
 #include "src/utils/utils.h"
 
@@ -1452,12 +1455,14 @@ class ReducerBase : public Next {
   }
 
   OpIndex REDUCE(FastApiCall)(
-      V<LazyFrameState> frame_state, V<Object> data_argument,
+      V<LazyFrameState> frame_state,
+      OptionalV<EagerFrameState> eager_frame_state, V<Object> data_argument,
       V<Context> context, base::Vector<const OpIndex> arguments,
       const FastApiCallParameters* parameters,
       base::Vector<const RegisterRepresentation> out_reps) {
-    OpIndex raw_call = Next::ReduceFastApiCall(
-        frame_state, data_argument, context, arguments, parameters, out_reps);
+    OpIndex raw_call =
+        Next::ReduceFastApiCall(frame_state, eager_frame_state, data_argument,
+                                context, arguments, parameters, out_reps);
     bool has_catch_block = CatchIfInCatchScope(raw_call);
     return ReduceDidntThrow(raw_call, has_catch_block,
                             &Asm()
@@ -2246,6 +2251,10 @@ class AssemblerOpInterface : public Next {
     return V<Boolean>::Cast(
         Convert(input, ConvertOp::Kind::kObject, ConvertOp::Kind::kBoolean));
   }
+  V<HeapObject> ConvertToHeapObject(V<Object> input) {
+    return V<HeapObject>::Cast(
+        Convert(input, ConvertOp::Kind::kObject, ConvertOp::Kind::kHeapObject));
+  }
   V<String> ConvertNumberToString(V<Number> input) {
     return V<String>::Cast(
         Convert(input, ConvertOp::Kind::kNumber, ConvertOp::Kind::kString));
@@ -2287,7 +2296,7 @@ class AssemblerOpInterface : public Next {
     return V<Number>::Cast(ConvertUntaggedToJSPrimitive(
         input, ConvertUntaggedToJSPrimitiveOp::JSPrimitiveKind::kNumber,
         RegisterRepresentation::Float64(),
-        ConvertUntaggedToJSPrimitiveOp::InputInterpretation::kSigned,
+        ConvertUntaggedToJSPrimitiveOp::InputInterpretation::kDouble,
         minus_zero_mode));
   }
 
@@ -2972,9 +2981,13 @@ class AssemblerOpInterface : public Next {
     return LoadProtectedPointerField(base, OpIndex::Invalid(), kind, offset);
   }
 
-  // Load a trusted (indirect) pointer. Returns Smi or ExposedTrustedObject.
-  V<Object> LoadTrustedPointer(V<HeapObject> base, LoadOp::Kind kind,
-                               TrustedPointerTagRange tag_range, int offset) {
+  // Load a trusted (indirect) pointer. Returns an ExposedTrustedObject.
+  // TODO(dmercadier): Remove this non-templated overload (moving its body into
+  // the templated overload below) once TurboFan is removed.
+  V<ExposedTrustedObject> LoadTrustedPointer(V<HeapObject> base,
+                                             LoadOp::Kind kind,
+                                             TrustedPointerTagRange tag_range,
+                                             int offset) {
 #if V8_ENABLE_SANDBOX
     static_assert(COMPRESS_POINTERS_BOOL);
     V<WordPtr> table_address =
@@ -2983,21 +2996,20 @@ class AssemblerOpInterface : public Next {
         Load(table_address, LoadOp::Kind::RawAligned().Immutable(),
              MemoryRepresentation::UintPtr(),
              Internals::kExternalEntityTableBasePointerOffset);
-    return LoadTrustedPointer(base, table, kind, tag_range, offset);
+    return ReduceIfReachableLoadTrustedPointer(base, table, kind, tag_range,
+                                               offset);
 #else
     return Load(base, kind, MemoryRepresentation::TaggedPointer(), offset);
 #endif  // V8_ENABLE_SANDBOX
   }
 
-#if V8_ENABLE_SANDBOX
-  V<Object> LoadTrustedPointer(V<HeapObject> base, V<WordPtr> table,
-                               LoadOp::Kind kind,
-                               TrustedPointerTagRange tag_range,
-                               int32_t offset) {
-    return ReduceIfReachableLoadTrustedPointer(base, table, kind, tag_range,
-                                               offset);
+  template <TrustedPointerTagRange tag_range>
+  V<TrustedTypeFor<tag_range>> LoadTrustedPointer(V<HeapObject> base,
+                                                  LoadOp::Kind kind,
+                                                  int offset) {
+    return V<TrustedTypeFor<tag_range>>::CastIfNeeded(
+        LoadTrustedPointer(base, kind, tag_range, offset));
   }
-#endif
 
   V<WordPtr> LoadExternalPointerFromObject(V<Object> object, int offset,
                                            ExternalPointerTag tag) {
@@ -3080,8 +3092,13 @@ class AssemblerOpInterface : public Next {
     return DecodeWord32(word32, BitField::kShift, BitField::kMask);
   }
 
+  // `IsNonZero` converts any non-0 value into 1.
+  V<Word32> IsNonZero(V<Word32> value) {
+    return Word32Equal(Word32Equal(value, 0), 0);
+  }
+
   V<Word32> IsSetWord32(V<Word32> word32, uint32_t mask) {
-    return Word32Equal(Word32Equal(Word32BitwiseAnd(word32, mask), 0), 0);
+    return IsNonZero(Word32BitwiseAnd(word32, mask));
   }
 
   template <typename BitField>
@@ -3475,8 +3492,7 @@ class AssemblerOpInterface : public Next {
   V<HeapNumber> AllocateHeapNumberWithValue(V<Float64> value,
                                             Factory* factory) {
     auto result = __ template Allocate<HeapNumber>(
-        __ IntPtrConstant(sizeof(HeapNumber)), AllocationType::kYoung,
-        kTaggedAligned);
+        sizeof(HeapNumber), AllocationType::kYoung, kTaggedAligned);
     __ InitializeField(result, AccessBuilder::ForMap(),
                        __ HeapConstant(factory->heap_number_map()));
     __ InitializeField(result, AccessBuilder::ForHeapNumberValue(), value);
@@ -3600,7 +3616,7 @@ class AssemblerOpInterface : public Next {
 #define DEF_CMOVE(Rep, rep)                                              \
   V<Rep> Rep##CMove(ConstOrV<Word32> cond, ConstOrV<Rep> vtrue,          \
                     ConstOrV<Rep> vfalse) {                              \
-    DCHECK(SupportedOperations::rep##_select());                         \
+    DCHECK(SupportedOperations::rep##_cmove());                          \
     return Select<Rep>(resolve(cond), resolve(vtrue), resolve(vfalse),   \
                        RegisterRepresentation::Rep(), BranchHint::kNone, \
                        SelectOp::Implementation::kForceCMove);           \
@@ -3674,6 +3690,49 @@ class AssemblerOpInterface : public Next {
             OpEffects effects = OpEffects().CanCallAnything()) {
     return Call<R>(callee, OptionalV<LazyFrameState>::Nullopt(),
                    base::VectorOf(arguments), descriptor, effects);
+  }
+
+  // Calls a C function with a simplified C descriptor.
+  template <typename R = AnyOrNone>
+  V<R> CallC(const MachineSignature* sig, V<CallTarget> callee,
+             base::Vector<const OpIndex> arguments,
+             OpEffects effects = OpEffects().CanCallAnything()) {
+    if (V8_UNLIKELY(Asm().generating_unreachable_operations())) {
+      return V<R>::Invalid();
+    }
+    DCHECK_LE(sig->return_count(), 1);
+    DCHECK_EQ(sig->parameter_count(), arguments.size());
+    Zone* graph_zone = Asm().output_graph().graph_zone();
+    const CallDescriptor* call_descriptor =
+        Linkage::GetSimplifiedCDescriptor(graph_zone, sig);
+    const TSCallDescriptor* ts_call_descriptor = TSCallDescriptor::Create(
+        call_descriptor, CanThrow{false}, LazyDeoptOnThrow{false}, graph_zone);
+    return Call<R>(callee, OptionalV<LazyFrameState>::Nullopt(), arguments,
+                   ts_call_descriptor, effects);
+  }
+  template <typename R = AnyOrNone>
+  V<R> CallC(const MachineSignature* sig, V<CallTarget> callee,
+             std::initializer_list<OpIndex> arguments,
+             OpEffects effects = OpEffects().CanCallAnything()) {
+    return CallC<R>(sig, callee, base::VectorOf(arguments), effects);
+  }
+  template <typename R = AnyOrNone>
+  V<R> CallC(const MachineSignature* sig, ExternalReference target,
+             base::Vector<const OpIndex> arguments,
+             OpEffects effects = OpEffects().CanCallAnything()) {
+    return CallC<R>(sig, ExternalConstant(target), arguments, effects);
+  }
+  template <typename R = AnyOrNone>
+  V<R> CallC(const MachineSignature* sig, ExternalReference target,
+             std::initializer_list<OpIndex> arguments,
+             OpEffects effects = OpEffects().CanCallAnything()) {
+    return CallC<R>(sig, ExternalConstant(target), base::VectorOf(arguments),
+                    effects);
+  }
+  template <typename R = AnyOrNone>
+  V<R> CallC(const MachineSignature* sig, ExternalReference target, OpIndex arg,
+             OpEffects effects = OpEffects().CanCallAnything()) {
+    return CallC<R>(sig, target, {arg}, effects);
   }
 
   template <typename Descriptor>
@@ -4848,23 +4907,26 @@ class AssemblerOpInterface : public Next {
   }
 
 #ifdef V8_INTL_SUPPORT
-  V<String> StringToCaseIntl(V<String> string, V<LazyFrameState> frame_state,
-                             V<Context> context,
-                             StringToCaseIntlOp::Kind kind) {
+  V<String> StringToCaseIntl(
+      V<String> string, V<LazyFrameState> frame_state, V<Context> context,
+      StringToCaseIntlOp::Kind kind,
+      LazyDeoptOnThrow lazy_deopt_on_throw = LazyDeoptOnThrow{false}) {
     return ReduceIfReachableStringToCaseIntl(string, frame_state, context, kind,
-                                             LazyDeoptOnThrow{false});
+                                             lazy_deopt_on_throw);
   }
-  V<String> StringToLowerCaseIntl(V<String> string,
-                                  V<LazyFrameState> frame_state,
-                                  V<Context> context) {
+  V<String> StringToLowerCaseIntl(
+      V<String> string, V<LazyFrameState> frame_state, V<Context> context,
+      LazyDeoptOnThrow lazy_deopt_on_throw = LazyDeoptOnThrow{false}) {
     return StringToCaseIntl(string, frame_state, context,
-                            StringToCaseIntlOp::Kind::kLower);
+                            StringToCaseIntlOp::Kind::kLower,
+                            lazy_deopt_on_throw);
   }
-  V<String> StringToUpperCaseIntl(V<String> string,
-                                  V<LazyFrameState> frame_state,
-                                  V<Context> context) {
+  V<String> StringToUpperCaseIntl(
+      V<String> string, V<LazyFrameState> frame_state, V<Context> context,
+      LazyDeoptOnThrow lazy_deopt_on_throw = LazyDeoptOnThrow{false}) {
     return StringToCaseIntl(string, frame_state, context,
-                            StringToCaseIntlOp::Kind::kUpper);
+                            StringToCaseIntlOp::Kind::kUpper,
+                            lazy_deopt_on_throw);
   }
   V<Smi> StringLocaleCompareIntl(V<JSFunction> locale_compare_fn,
                                  V<Object> left, V<Object> right,
@@ -5054,12 +5116,15 @@ class AssemblerOpInterface : public Next {
     return ReduceIfReachableFloat64SameValue(resolve(left), resolve(right));
   }
 
-  OpIndex FastApiCall(V<LazyFrameState> frame_state, V<Object> data_argument,
-                      V<Context> context, base::Vector<const OpIndex> arguments,
+  OpIndex FastApiCall(V<LazyFrameState> frame_state,
+                      OptionalV<EagerFrameState> eager_frame_state,
+                      V<Object> data_argument, V<Context> context,
+                      base::Vector<const OpIndex> arguments,
                       const FastApiCallParameters* parameters,
                       base::Vector<const RegisterRepresentation> out_reps) {
-    return ReduceIfReachableFastApiCall(frame_state, data_argument, context,
-                                        arguments, parameters, out_reps);
+    return ReduceIfReachableFastApiCall(frame_state, eager_frame_state,
+                                        data_argument, context, arguments,
+                                        parameters, out_reps);
   }
 
   V<None> RuntimeAbort(AbortReason reason) {
@@ -5121,7 +5186,7 @@ class AssemblerOpInterface : public Next {
   template <RootIndex index>
   V<root_type_t<index>> LoadRoot() {
     using RootObjectType = root_type_t<index>;
-    Isolate* isolate = __ data() -> isolate();
+    Isolate* isolate = __ data()->isolate();
     if (RootsTable::IsImmortalImmovable(index)) {
       if (isolate != nullptr) {
         Handle<Object> root = isolate->root_handle(index);
@@ -5420,6 +5485,14 @@ class AssemblerOpInterface : public Next {
     return ReduceIfReachableWasmRefFunc(wasm_instance, function_index);
   }
 
+  V<Smi> WasmRefI31(ConstOrV<Word32> input, SharedFlag is_shared) {
+    return ReduceIfReachableWasmRefI31(resolve(input), is_shared);
+  }
+
+  V<Word32> WasmI31Get(V<Smi> input, bool is_signed) {
+    return ReduceIfReachableWasmI31Get(input, is_signed);
+  }
+
   V<String> StringAsWtf16(V<String> string) {
     return ReduceIfReachableStringAsWtf16(string);
   }
@@ -5618,8 +5691,8 @@ class AssemblerOpInterface : public Next {
   //   compile-time constant instance from the PipelineData and embed it.
   V<WasmTrustedInstanceData> WasmInstanceData() {
     if (Asm().data()->is_wasm()) {
-      return Parameter(wasm::kWasmInstanceDataParameterIndex,
-                       RegisterRepresentation::Tagged());
+      return Parameter<WasmTrustedInstanceData>(
+          wasm::kWasmInstanceDataParameterIndex);
     } else {
       DCHECK(!Asm().data()->wasm_instance().is_null());
       return HeapConstant(Asm().data()->wasm_instance());
@@ -5635,8 +5708,6 @@ class AssemblerOpInterface : public Next {
   V<None> WasmIncCoverageCounter(Address counter_addr) {
     return ReduceIfReachableWasmIncCoverageCounter(counter_addr);
   }
-
-  V<WordPtr> WasmFXArgBuffer() { return ReduceIfReachableWasmFXArgBuffer(); }
 #endif  // V8_ENABLE_WEBASSEMBLY
 
 #ifdef V8_ENABLE_CONTINUATION_PRESERVED_EMBEDDER_DATA
@@ -5670,7 +5741,7 @@ class AssemblerOpInterface : public Next {
   }
 
   void CanonicalizeEmbeddedBuiltinsConstantIfNeeded(Handle<HeapObject> object) {
-    Isolate* isolate = __ data() -> isolate();
+    Isolate* isolate = __ data()->isolate();
     if (!isolate) return;
     if (!isolate->IsGeneratingEmbeddedBuiltins()) return;
     CanonicalizeEmbeddedBuiltinsConstantIfNeededImpl(isolate, object);

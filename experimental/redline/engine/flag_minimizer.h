@@ -51,6 +51,9 @@ class PlainCrashRunner {
   const std::string& error() const { return error_; }
 
  private:
+  int RunBatch(const std::vector<std::string>& args, int runs, int needed,
+               int max_timeout_retries, bool early_stop);
+
   std::string executable_;
   std::vector<std::pair<std::string, std::string>> env_;
   CrashSignature signature_;
@@ -104,10 +107,12 @@ bool HasNativeCall(std::string_view script);
 
 // True for a flag that the flag search of a reproducer keeps. If `natives`
 // is true (the script calls a runtime function with `%`), it keeps
-// --allow-natives-syntax. It always keeps --single-threaded and
-// --random-seed, because they make a plain d8 run more deterministic. It
-// also keeps --stress-runs, which an amplified crash needs.
-bool KeepReproFlag(std::string_view flag, bool natives);
+// `--allow-natives-syntax`. If `bundle` is true (the script uses `--bundle`
+// markers), it keeps `--bundle`. It always keeps `--single-threaded` and
+// `--random-seed`, because they make a plain d8 run more deterministic. It
+// also always keeps `--stress-runs` and `--fuzzing`. An amplified crash needs
+// `--stress-runs`, and other d8 builds can abort without `--fuzzing`.
+bool KeepReproFlag(std::string_view flag, bool natives, bool bundle = false);
 
 }  // namespace redline
 

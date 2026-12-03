@@ -28,13 +28,9 @@ bool CastTraits<ReadOnly<T>>::AllowFrom(Tagged<HeapObject> value) {
 }
 
 // static
-bool HeapLayout::InYoungGeneration(const MemoryChunk* chunk,
-                                   Tagged<HeapObject> object) {
+bool HeapLayout::InYoungGeneration(const MemoryChunk* chunk) {
   if constexpr (v8_flags.single_generation.value()) {
     return false;
-  }
-  if constexpr (v8_flags.sticky_mark_bits.value()) {
-    return InYoungGenerationForStickyMarkbits(chunk, object);
   }
   const bool in_young_generation = chunk->InYoungGeneration();
 #ifdef DEBUG
@@ -61,7 +57,7 @@ bool HeapLayout::InYoungGeneration(Tagged<MaybeObject> object) {
 
 // static
 bool HeapLayout::InYoungGeneration(Tagged<HeapObject> object) {
-  return InYoungGeneration(MemoryChunk::FromHeapObject(object), object);
+  return InYoungGeneration(MemoryChunk::FromHeapObject(object));
 }
 
 // static
@@ -80,11 +76,6 @@ bool HeapLayout::InAnySharedSpace(Tagged<HeapObject> object) {
     return true;
   }
   return HeapLayout::InWritableSharedSpace(object);
-}
-
-// static
-bool HeapLayout::InAnyLargeSpace(Tagged<HeapObject> object) {
-  return MemoryChunk::FromHeapObject(object)->IsLargePage();
 }
 
 // static
@@ -117,9 +108,6 @@ bool TrustedHeapLayout::InYoungGeneration(Tagged<HeapObject> object) {
   if constexpr (v8_flags.single_generation.value()) {
     return false;
   }
-  if constexpr (v8_flags.sticky_mark_bits.value()) {
-    return InYoungGenerationForStickyMarkbits(object);
-  }
   const AllocationSpace owner_identity =
       BasePage::FromHeapObject(object)->owner_identity();
   return owner_identity == NEW_SPACE || owner_identity == NEW_LO_SPACE;
@@ -137,6 +125,17 @@ bool TrustedHeapLayout::InWritableSharedSpace(Tagged<HeapObject> object) {
 bool TrustedHeapLayout::InWritableSharedSpace(const Isolate* isolate,
                                               Tagged<HeapObject> object) {
   return BasePage::FromHeapObject(isolate, object)->is_writable_shared();
+}
+
+// static
+bool TrustedHeapLayout::InAnyLargeSpace(Tagged<HeapObject> object) {
+  return BasePage::FromHeapObject(object)->is_large();
+}
+
+// static
+bool TrustedHeapLayout::InAnyLargeSpace(const Isolate* isolate,
+                                        Tagged<HeapObject> object) {
+  return BasePage::FromHeapObject(isolate, object)->is_large();
 }
 
 }  // namespace v8::internal

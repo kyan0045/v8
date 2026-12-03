@@ -836,13 +836,18 @@ void Builtins::Generate_ResumeGeneratorTrampoline(MacroAssembler* masm) {
   // -----------------------------------
 
   // Store input value into generator object.
-  __ StoreTaggedField(
-      FieldOperand(rdx, offsetof(JSGeneratorObject, input_or_debug_pos_)), rax);
+  __ StoreTaggedField(FieldOperand(rdx, offsetof(JSGeneratorObject, input_)),
+                      rax);
   Register object = WriteBarrierDescriptor::ObjectRegister();
   __ Move(object, rdx);
-  __ RecordWriteField(object, offsetof(JSGeneratorObject, input_or_debug_pos_),
-                      rax, WriteBarrierDescriptor::SlotAddressRegister(),
+  // 16-byte stack alignment: this builtin is frameless and callers call it with
+  // an aligned rsp, so the single return address slot leaves rsp at 8 mod 16.
+  // Pad it for the RecordWrite builtin call.
+  if constexpr (ShouldPadArguments(1)) __ PushTaggedStackPadding();
+  __ RecordWriteField(object, offsetof(JSGeneratorObject, input_), rax,
+                      WriteBarrierDescriptor::SlotAddressRegister(),
                       SaveFPRegsMode::kIgnore);
+  if constexpr (ShouldPadArguments(1)) __ DropStackPadding();
   // Check that rdx is still valid, RecordWrite might have clobbered it.
   __ AssertGeneratorObject(rdx);
 
@@ -851,22 +856,19 @@ void Builtins::Generate_ResumeGeneratorTrampoline(MacroAssembler* masm) {
                      FieldOperand(rdx, offsetof(JSGeneratorObject, function_)));
   __ LoadTaggedField(rsi, FieldOperand(rdi, offsetof(JSFunction, context_)));
 
-  // Flood function if we are stepping.
-  Label prepare_step_in_if_stepping, prepare_step_in_suspended_generator;
-  Label stepping_prepared;
   ExternalReference debug_hook =
       ExternalReference::debug_hook_on_function_call_address(masm->isolate());
-  Operand debug_hook_operand = masm->ExternalReferenceAsOperand(debug_hook);
-  __ cmpb(debug_hook_operand, Immediate(0));
-  __ j(not_equal, &prepare_step_in_if_stepping);
-
-  // Flood function if we need to continue stepping in the suspended generator.
   ExternalReference debug_suspended_generator =
       ExternalReference::debug_suspended_generator_address(masm->isolate());
-  Operand debug_suspended_generator_operand =
-      masm->ExternalReferenceAsOperand(debug_suspended_generator);
-  __ cmpq(rdx, debug_suspended_generator_operand);
-  __ j(equal, &prepare_step_in_suspended_generator);
+
+  // Fast path: check a single IsolateData byte covering both
+  // debug_hook_on_function_call and debug_suspended_generator.
+  Label check_debug_stepping, prepare_step_in_if_stepping,
+      prepare_step_in_suspended_generator, stepping_prepared;
+  __ cmpb(Operand(kRootRegister,
+                  IsolateData::has_debug_resume_generator_check_offset()),
+          Immediate(0));
+  __ j(not_equal, &check_debug_stepping);
   __ bind(&stepping_prepared);
 
   // ----------- S t a t e -------------
@@ -881,57 +883,47 @@ void Builtins::Generate_ResumeGeneratorTrampoline(MacroAssembler* masm) {
   Register return_address = r11;
   Register params_array = rbx;
 
-  // Compute actual arguments count value as a formal parameter count without
-  // receiver, loaded from the dispatch table entry or shared function info.
+  // Compute actual arguments count value as a formal parameter count including
+  // receiver, loaded from the dispatch table entry.
   static_assert(kJavaScriptCallCodeStartRegister == rcx, "ABI mismatch");
   static_assert(kJavaScriptCallDispatchHandleRegister == r15, "ABI mismatch");
   __ movl(r15, FieldOperand(rdi, offsetof(JSFunction, dispatch_handle_)));
   __ LoadEntrypointAndParameterCountFromJSDispatchTable(rcx, argc, r15);
 
-  Label stack_overflow;
-  __ StackOverflowCheck(argc, &stack_overflow, Label::kFar);
+  // Up to this many formal parameters are pushed by unrolled code without a
+  // StackOverflowCheck; the resumed function's prologue performs the stack
+  // check.
+  static constexpr int kMaxUnrolledParameters = 3;
 
+  // Pushes stack alignment padding (if needed) and formal parameters n-1..0.
+  auto push_parameters = [&](int n) {
+    if (ShouldPadArguments(JSParameterCount(n))) __ PushTaggedStackPadding();
+    for (int i = n - 1; i >= 0; i--) {
+      __ PushTaggedField(
+          FieldOperand(params_array,
+                       OFFSET_OF_DATA_START(FixedArray) + i * kTaggedSize),
+          decompr_scratch1);
+    }
+  };
+
+  // Push formal parameters, then the receiver.
+  Label push_arguments, args_pushed, stack_overflow;
+  static_assert(kDontAdaptArgumentsSentinel < JSParameterCount(0));
+  static_assert(JSParameterCount(0) == 1);
   __ PopReturnAddressTo(return_address);
-
-  // Сopy the function arguments from the generator object's register file.
-  {
-    Label push_arguments, done_loop, loop;
-
-    // In case the formal parameter count is kDontAdaptArgumentsSentinel the
-    // actual arguments count should be set accordingly.
-    static_assert(kDontAdaptArgumentsSentinel < JSParameterCount(0));
-    __ cmpl(argc, Immediate(JSParameterCount(0)));
-    __ j(kGreaterThan, &push_arguments, Label::kNear);
-    __ movl(argc, Immediate(JSParameterCount(0)));
-    __ jmp(&done_loop, Label::kNear);
-
-    __ bind(&push_arguments);
-    __ LoadTaggedField(params_array,
-                       FieldOperand(rdx, offsetof(JSGeneratorObject,
-                                                  parameters_and_registers_)));
-
-    // Exclude receiver.
-    __ leal(index, Operand(argc, -1));
-
-    __ bind(&loop);
-    __ decl(index);
-    __ j(kLessThan, &done_loop, Label::kNear);
-    __ PushTaggedField(FieldOperand(params_array, index, times_tagged_size,
-                                    OFFSET_OF_DATA_START(FixedArray)),
-                       decompr_scratch1);
-    __ jmp(&loop);
-    __ bind(&done_loop);
-
-    // Push the receiver.
-    __ PushTaggedField(
-        FieldOperand(rdx, offsetof(JSGeneratorObject, receiver_)),
-        decompr_scratch1);
-  }
+  __ cmpl(argc, Immediate(JSParameterCount(0)));
+  __ j(kGreaterThan, &push_arguments);
+  __ movl(argc, Immediate(JSParameterCount(0)));
+  push_parameters(0);
+  __ bind(&args_pushed);
+  __ PushTaggedField(FieldOperand(rdx, offsetof(JSGeneratorObject, receiver_)),
+                     decompr_scratch1);
+  __ PushReturnAddressFrom(return_address);
 
   // Underlying function needs to have bytecode available.
   if (v8_flags.debug_code) {
     Label is_baseline, is_unavailable, ok;
-    Register scratch = ReassignRegister(params_array);
+    Register scratch = params_array;
     __ LoadTaggedField(
         scratch,
         FieldOperand(rdi, offsetof(JSFunction, shared_function_info_)));
@@ -952,7 +944,6 @@ void Builtins::Generate_ResumeGeneratorTrampoline(MacroAssembler* masm) {
 
   // Resume (Ignition/TurboFan) generator object.
   {
-    __ PushReturnAddressFrom(return_address);
     // We abuse new.target both to indicate that this is a resume call and to
     // pass in the generator object.  In ordinary calls, new.target is always
     // undefined because generator functions are non-constructable.
@@ -961,14 +952,80 @@ void Builtins::Generate_ResumeGeneratorTrampoline(MacroAssembler* masm) {
     __ jmp(rcx);
   }
 
+  __ bind(&push_arguments);
+  {
+    Label two_or_three_params, three_params, many_params;
+    __ cmpl(argc, Immediate(JSParameterCount(kMaxUnrolledParameters)));
+    __ j(kGreaterThan, &many_params);
+
+    __ LoadTaggedField(params_array,
+                       FieldOperand(rdx, offsetof(JSGeneratorObject,
+                                                  parameters_and_registers_)));
+
+    static_assert(kMaxUnrolledParameters == 3);
+    __ cmpl(argc, Immediate(JSParameterCount(1)));
+    __ j(kGreaterThan, &two_or_three_params, Label::kNear);
+    push_parameters(1);
+    __ jmp(&args_pushed);
+
+    __ bind(&two_or_three_params);
+    __ cmpl(argc, Immediate(JSParameterCount(2)));
+    __ j(kGreaterThan, &three_params, Label::kNear);
+    push_parameters(2);
+    __ jmp(&args_pushed);
+
+    __ bind(&three_params);
+    push_parameters(3);
+    __ jmp(&args_pushed);
+
+    __ bind(&many_params);
+    __ StackOverflowCheck(argc, &stack_overflow, Label::kFar);
+    // 16-byte stack alignment: the parameters plus the receiver are {argc}
+    // slots in total, so pad them to an even number of slots.
+    PushArgumentPaddingForArgc(masm, argc);
+    __ LoadTaggedField(params_array,
+                       FieldOperand(rdx, offsetof(JSGeneratorObject,
+                                                  parameters_and_registers_)));
+    // Exclude receiver.
+    __ leal(index, Operand(argc, -1));
+    Label loop;
+    __ bind(&loop);
+    __ decl(index);
+    __ j(kLessThan, &args_pushed);
+    __ PushTaggedField(FieldOperand(params_array, index, times_tagged_size,
+                                    OFFSET_OF_DATA_START(FixedArray)),
+                       decompr_scratch1);
+    __ jmp(&loop);
+  }
+
+  __ bind(&check_debug_stepping);
+  {
+    // Flood function if we are stepping.
+    Operand debug_hook_operand = masm->ExternalReferenceAsOperand(debug_hook);
+    __ cmpb(debug_hook_operand, Immediate(0));
+    __ j(not_equal, &prepare_step_in_if_stepping);
+
+    // Flood function if we need to continue stepping in the suspended
+    // generator.
+    Operand debug_suspended_generator_operand =
+        masm->ExternalReferenceAsOperand(debug_suspended_generator);
+    __ cmpq(rdx, debug_suspended_generator_operand);
+    __ j(equal, &prepare_step_in_suspended_generator);
+    __ jmp(&stepping_prepared);
+  }
+
   __ bind(&prepare_step_in_if_stepping);
   {
     FrameScope scope(masm, StackFrame::INTERNAL);
     __ Push(rdx);
+    // 16-byte stack alignment: pad the single saved slot. The two runtime
+    // arguments below need no padding.
+    if constexpr (ShouldPadArguments(1)) __ PushTaggedStackPadding();
     __ Push(rdi);
     // Push hole as receiver since we do not use it for stepping.
     __ PushRoot(RootIndex::kTheHoleValue);
     __ CallRuntime(Runtime::kDebugOnFunctionCall);
+    if constexpr (ShouldPadArguments(1)) __ DropStackPadding();
     __ Pop(rdx);
     __ LoadTaggedField(
         rdi, FieldOperand(rdx, offsetof(JSGeneratorObject, function_)));
@@ -979,7 +1036,10 @@ void Builtins::Generate_ResumeGeneratorTrampoline(MacroAssembler* masm) {
   {
     FrameScope scope(masm, StackFrame::INTERNAL);
     __ Push(rdx);
+    // 16-byte stack alignment: pad the single saved slot.
+    if constexpr (ShouldPadArguments(1)) __ PushTaggedStackPadding();
     __ CallRuntime(Runtime::kDebugPrepareStepInSuspendedGenerator);
+    if constexpr (ShouldPadArguments(1)) __ DropStackPadding();
     __ Pop(rdx);
     __ LoadTaggedField(
         rdi, FieldOperand(rdx, offsetof(JSGeneratorObject, function_)));
@@ -987,6 +1047,7 @@ void Builtins::Generate_ResumeGeneratorTrampoline(MacroAssembler* masm) {
   __ jmp(&stepping_prepared);
 
   __ bind(&stack_overflow);
+  __ PushReturnAddressFrom(return_address);
   {
     FrameScope scope(masm, StackFrame::INTERNAL);
     __ CallRuntime(Runtime::kThrowStackOverflow);
@@ -1245,9 +1306,9 @@ void Builtins::Generate_InterpreterEntryTrampoline(
     __ leaq(r11, Operand(rcx, r11, times_system_pointer_size, 0));
 
     // Do a stack check to ensure we don't go over the limit.
-    __ movq(rax, rsp);
-    __ subq(rax, r11);
-    __ cmpq(rax, __ StackLimitAsOperand(StackLimitKind::kRealStackLimit));
+    __ addq(r11, __ StackLimitAsOperand(StackLimitKind::kRealStackLimit));
+    __ j(carry, &stack_overflow);
+    __ cmpq(rsp, r11);
     __ j(below, &stack_overflow);
 
     // If ok, push undefined as the initial value for all register file entries.
@@ -1263,6 +1324,9 @@ void Builtins::Generate_InterpreterEntryTrampoline(
     __ subq(rcx, Immediate(kSystemPointerSize));
     __ j(greater_equal, &loop_header, Label::kNear);
   }
+  // The interpreter frame (fixed header plus register file) keeps rsp 16-byte
+  // aligned (16-byte stack alignment only).
+  __ AssertSpAlignedForCall();
 
   // If the bytecode array has a valid incoming new target or generator object
   // register, initialize it with incoming value which was passed in rdx.
@@ -1599,6 +1663,9 @@ void Builtins::Generate_ConstructForwardAllArgsImpl(
                          kSystemPointerSize));
 
   // Copy the arguments on the stack. r8 is a scratch register.
+  // The forwarded arguments plus the receiver slot are {rax} slots in total,
+  // padded to an even number of slots (16-byte stack alignment only).
+  PushArgumentPaddingForArgc(masm, rax);
   Register argc_without_receiver = r11;
   __ leaq(argc_without_receiver, Operand(rax, -kJSArgcReceiverSlots));
   __ PushArray(rcx, argc_without_receiver, r8);
@@ -2047,9 +2114,25 @@ void Builtins::Generate_BaselineOutOfLinePrologue(MacroAssembler* masm) {
     __ Move(kScratchRegister, rsp);
     DCHECK_NE(frame_size, new_target);
     __ subq(kScratchRegister, frame_size);
+    __ j(carry, &call_stack_guard);
     __ cmpq(kScratchRegister,
             __ StackLimitAsOperand(StackLimitKind::kInterruptStackLimit));
     __ j(below, &call_stack_guard);
+  }
+
+  // Reduce interrupt budget.
+  Label budget_interrupt;
+  {
+    ASM_CODE_COMMENT_STRING(masm, "Update Interrupt Budget");
+    Register bytecode_array = descriptor.GetRegisterParameter(
+        BaselineOutOfLinePrologueDescriptor::kInterpreterBytecodeArray);
+    __ SmiUntagField(
+        kScratchRegister,
+        FieldOperand(bytecode_array, offsetof(BytecodeArray, length_)));
+    __ subl(
+        FieldOperand(feedback_cell, offsetof(FeedbackCell, interrupt_budget_)),
+        kScratchRegister);
+    __ j(less, &budget_interrupt);
   }
 
   // Push the return address back onto the stack for return.
@@ -2058,6 +2141,42 @@ void Builtins::Generate_BaselineOutOfLinePrologue(MacroAssembler* masm) {
   __ LoadRoot(kInterpreterAccumulatorRegister, RootIndex::kUndefinedValue);
   __ Ret();
 
+  __ bind(&budget_interrupt);
+  {
+    ASM_CODE_COMMENT_STRING(masm, "Budget interrupt call");
+    {
+      // Push the baseline code return address now, as if it had been pushed by
+      // the call to this builtin.
+      __ PushReturnAddressFrom(return_address);
+      FrameScope inner_frame_scope(masm, StackFrame::INTERNAL);
+      // Save incoming new target or generator
+      __ Push(new_target);
+#ifdef V8_JS_LINKAGE_INCLUDES_DISPATCH_HANDLE
+      __ PushDispatchHandle(kJavaScriptCallDispatchHandleRegister, rcx);
+#endif
+      // 16-byte stack alignment: as in the stack guard path below, pad the
+      // saved slots to an even number; PushArgument pads the single runtime
+      // argument. We can't eliminate the double padding when kSavedSlots is odd
+      // because the callee (CEntry) will always drop one padding slot alongside
+      // the single argument.
+      constexpr int kSavedSlots =
+          1 + (V8_JS_LINKAGE_INCLUDES_DISPATCH_HANDLE_BOOL ? 1 : 0);
+      if constexpr (ShouldPadArguments(kSavedSlots)) {
+        __ PushTaggedStackPadding();
+      }
+      __ PushArgument(closure);
+      __ CallRuntime(Runtime::kBytecodeBudgetInterrupt_Sparkplug, 1);
+      if constexpr (ShouldPadArguments(kSavedSlots)) __ DropStackPadding();
+#ifdef V8_JS_LINKAGE_INCLUDES_DISPATCH_HANDLE
+      __ PopDispatchHandle(kJavaScriptCallDispatchHandleRegister, rcx);
+#endif
+      __ Pop(new_target);
+    }
+
+    // Return to caller pushed pc, without any frame teardown.
+    __ LoadRoot(kInterpreterAccumulatorRegister, RootIndex::kUndefinedValue);
+    __ Ret();
+  }
 
   __ bind(&call_stack_guard);
   {
@@ -2072,9 +2191,22 @@ void Builtins::Generate_BaselineOutOfLinePrologue(MacroAssembler* masm) {
 #ifdef V8_JS_LINKAGE_INCLUDES_DISPATCH_HANDLE
       __ PushDispatchHandle(kJavaScriptCallDispatchHandleRegister, rcx);
 #endif
+      // 16-byte stack alignment: the baseline frame header (rbp plus six
+      // slots) and the re-pushed return address leave rsp at 8 mod 16 here,
+      // just like on entry of a regular call, so the INTERNAL frame starts
+      // aligned. Pad the saved slots to an even number; PushArgument pads the
+      // single runtime argument. We can't eliminate the double padding when
+      // kSavedSlots is odd because the callee (CEntry) will always drop one
+      // padding slot alongside the single argument.
+      constexpr int kSavedSlots =
+          1 + (V8_JS_LINKAGE_INCLUDES_DISPATCH_HANDLE_BOOL ? 1 : 0);
+      if constexpr (ShouldPadArguments(kSavedSlots)) {
+        __ PushTaggedStackPadding();
+      }
       __ SmiTag(frame_size);
-      __ Push(frame_size);
+      __ PushArgument(frame_size);
       __ CallRuntime(Runtime::kStackGuardWithGap, 1);
+      if constexpr (ShouldPadArguments(kSavedSlots)) __ DropStackPadding();
 #ifdef V8_JS_LINKAGE_INCLUDES_DISPATCH_HANDLE
       __ PopDispatchHandle(kJavaScriptCallDispatchHandleRegister, rcx);
 #endif
@@ -2125,6 +2257,16 @@ void Generate_ContinueToBuiltinHelper(MacroAssembler* masm,
   ASM_CODE_COMMENT(masm);
   const RegisterConfiguration* config(RegisterConfiguration::Default());
   int allocatable_register_count = config->num_allocatable_general_registers();
+  // The deoptimizer pushes padding slots below the saved registers to keep the
+  // frame 16-byte aligned (16-byte stack alignment only, and only when the
+  // number of allocatable registers makes the frame odd). Drop them first so
+  // that rsp points at the saved registers.
+  const int padding_slot_count =
+      BuiltinContinuationFrameConstants::PaddingSlotCount(
+          allocatable_register_count);
+  if (padding_slot_count > 0) {
+    __ leaq(rsp, Operand(rsp, padding_slot_count * kSystemPointerSize));
+  }
   if (with_result) {
     if (javascript_builtin) {
       // kScratchRegister is not included in the allocateable registers.
@@ -2367,24 +2509,85 @@ void Builtins::Generate_FunctionPrototypeCall(MacroAssembler* masm) {
     __ movq(rdi, args.GetReceiverOperand());
   }
 
-  // 2. Save the return address and drop the callable.
-  __ PopReturnAddressTo(rbx);
-  __ Pop(kScratchRegister);
-
-  // 3. Make sure we have at least one argument.
-  {
-    Label done;
+  Label call;
+  if constexpr (V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) {
+    // The {n} stack arguments (including the receiver) are padded to an even
+    // number of slots, with any padding slot above the last argument. Removing
+    // the callable flips the parity of {n}, so the remaining arguments have to
+    // be shifted by one slot to either add or remove the padding slot.
+    Label has_this_arg, odd_argc, shifted;
     __ cmpq(rax, Immediate(JSParameterCount(0)));
-    __ j(greater, &done, Label::kNear);
-    __ PushRoot(RootIndex::kUndefinedValue);
-    __ incq(rax);
-    __ bind(&done);
-  }
+    __ j(greater, &has_this_arg, Label::kNear);
 
-  // 4. Push back the return address one slot down on the stack (overwriting the
-  // original callable), making the original first argument the new receiver.
-  __ PushReturnAddressFrom(rbx);
+    // 2a. No arguments: [callable, padding] becomes [undefined, padding] and
+    // the argument count stays the same.
+    __ LoadRoot(rcx, RootIndex::kUndefinedValue);
+    __ movq(Operand(rsp, kSystemPointerSize), rcx);
+    __ jmp(&call);
+
+    __ bind(&has_this_arg);
+    __ testb(rax, Immediate(1));
+    __ j(not_zero, &odd_argc, Label::kNear);
+
+    // 2b. Even n (no padding slot): n - 1 is odd, so the argument area keeps
+    // its n slots. Move the n - 1 remaining arguments down by one slot
+    // (overwriting the callable) and turn the topmost slot into padding.
+    {
+      Label loop;
+      __ Move(rcx, 1);
+      __ bind(&loop);
+      __ movq(rdx,
+              Operand(rsp, rcx, times_system_pointer_size, kSystemPointerSize));
+      __ movq(Operand(rsp, rcx, times_system_pointer_size, 0), rdx);
+      __ incq(rcx);
+      __ cmpq(rcx, rax);
+      __ j(less, &loop, Label::kNear);
+      __ movq(Operand(rsp, rax, times_system_pointer_size, 0), Immediate(0));
+      __ jmp(&shifted);
+    }
+
+    // 2c. Odd n (one padding slot): n - 1 is even, so the argument area
+    // shrinks by two slots (the callable and the padding). Move the n - 1
+    // remaining arguments up by one slot (the last one overwrites the
+    // padding), then drop two slots below them.
+    __ bind(&odd_argc);
+    {
+      Label loop;
+      __ movq(rcx, rax);
+      __ bind(&loop);
+      __ movq(rdx, Operand(rsp, rcx, times_system_pointer_size, 0));
+      __ movq(Operand(rsp, rcx, times_system_pointer_size, kSystemPointerSize),
+              rdx);
+      __ decq(rcx);
+      __ cmpq(rcx, Immediate(2));
+      __ j(greater_equal, &loop, Label::kNear);
+      __ PopReturnAddressTo(rbx);
+      __ Drop(2);
+      __ PushReturnAddressFrom(rbx);
+    }
+    __ bind(&shifted);
+  } else {
+    // 2. Save the return address and drop the callable.
+    __ PopReturnAddressTo(rbx);
+    __ Pop(kScratchRegister);
+
+    // 3. Make sure we have at least one argument.
+    {
+      Label done;
+      __ cmpq(rax, Immediate(JSParameterCount(0)));
+      __ j(greater, &done, Label::kNear);
+      __ PushRoot(RootIndex::kUndefinedValue);
+      __ incq(rax);
+      __ bind(&done);
+    }
+
+    // 4. Push back the return address one slot down on the stack (overwriting
+    // the original callable), making the original first argument the new
+    // receiver.
+    __ PushReturnAddressFrom(rbx);
+  }
   __ decq(rax);  // One fewer argument (first argument is new receiver).
+  __ bind(&call);
 
   // 5. Call the callable.
   // Since we did not create a frame for Function.prototype.call() yet,
@@ -2512,7 +2715,20 @@ void Generate_AllocateSpaceAndShiftExistingArguments(
   Register new_space = kScratchRegister;
   __ movq(old_rsp, rsp);
 
-  __ leaq(new_space, Operand(count, times_system_pointer_size, 0));
+  if constexpr (V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) {
+    // The existing {argc} arguments occupy RoundUp(argc, 2) slots and the
+    // callee will drop RoundUp(argc + count, 2) slots, so only grow the stack
+    // by the difference. If {argc} is odd, the first new argument reuses the
+    // existing padding slot.
+    __ leaq(new_space, Operand(argc_in_out, count, times_1, 1));
+    __ andq(new_space, Immediate(~1));
+    __ leaq(scratch1, Operand(argc_in_out, 1));
+    __ andq(scratch1, Immediate(~1));
+    __ subq(new_space, scratch1);
+    __ shlq(new_space, Immediate(kSystemPointerSizeLog2));
+  } else {
+    __ leaq(new_space, Operand(count, times_system_pointer_size, 0));
+  }
   __ AllocateStackSpace(new_space);
 
   Register copy_count = argc_in_out;
@@ -2539,6 +2755,19 @@ void Generate_AllocateSpaceAndShiftExistingArguments(
   // We are especially constrained here because we are close to reaching the
   // limit for a near jump to the stackoverflow label, so every byte counts.
   __ addl(argc_in_out, count);  // Update total number of arguments.
+
+  if constexpr (V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) {
+    // If the new argument count is odd, the slot above the last (new) argument
+    // is the padding slot. It may hold a stale copy of a shifted argument, so
+    // make sure it holds a valid tagged value.
+    Label no_padding;
+    __ testb(argc_in_out, Immediate(1));
+    __ j(zero, &no_padding, Label::kNear);
+    __ movq(Operand(rsp, argc_in_out, times_system_pointer_size,
+                    kSystemPointerSize),
+            Immediate(0));
+    __ bind(&no_padding);
+  }
 }
 
 }  // namespace
@@ -2576,8 +2805,12 @@ void Builtins::Generate_CallOrConstructVarargs(MacroAssembler* masm,
   }
 
   Label stack_overflow;
+  // With 16-byte stack alignment the code in between grows, so the jump may
+  // no longer be near.
   __ StackOverflowCheck(rcx, &stack_overflow,
-                        DEBUG_BOOL ? Label::kFar : Label::kNear);
+                        (DEBUG_BOOL || V8_X64_16BYTE_STACK_ALIGNMENT_BOOL)
+                            ? Label::kFar
+                            : Label::kNear);
 
   // Push additional arguments onto the stack.
   // Move the arguments already in the stack,
@@ -2662,7 +2895,7 @@ void Builtins::Generate_CallOrConstructForwardVarargs(MacroAssembler* masm,
     {
       FrameScope scope(masm, StackFrame::MANUAL);
       __ EnterFrame(StackFrame::INTERNAL);
-      __ Push(rdx);
+      __ PushArgument(rdx);
       __ CallRuntime(Runtime::kThrowNotConstructor);
     }
     __ bind(&new_target_constructor);
@@ -2684,7 +2917,11 @@ void Builtins::Generate_CallOrConstructForwardVarargs(MacroAssembler* masm,
     // -----------------------------------
 
     // Check for stack overflow.
-    __ StackOverflowCheck(r8, &stack_overflow, Label::kNear);
+    // With 16-byte stack alignment the code in between grows, so the jump may
+    // no longer be near.
+    __ StackOverflowCheck(
+        r8, &stack_overflow,
+        V8_X64_16BYTE_STACK_ALIGNMENT_BOOL ? Label::kFar : Label::kNear);
 
     // Forward the arguments from the caller frame.
     // Move the arguments already in the stack,
@@ -2740,20 +2977,23 @@ void Builtins::Generate_CallFunction(MacroAssembler* masm,
       (DEBUG_BOOL || V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) ? Label::kFar
                                                          : Label::kNear;
 
-  __ LoadTaggedField(
-      rdx, FieldOperand(rdi, offsetof(JSFunction, shared_function_info_)));
-  // ----------- S t a t e -------------
-  //  -- rax : the number of arguments
-  //  -- rdx : the shared function info.
-  //  -- rdi : the function to call (checked to be a JSFunction)
-  // -----------------------------------
-
   // Enter the context of the function; ToObject has to run in the function
   // context, and we also need to take the global proxy from the function
   // context in case of conversion.
   __ LoadTaggedField(rsi, FieldOperand(rdi, offsetof(JSFunction, context_)));
-  // We need to convert the receiver for non-native sloppy mode functions.
   Label done_convert;
+  if (mode != ConvertReceiverMode::kNullOrUndefined) {
+    // JSReceivers never need conversion, so only look at the callee's
+    // language mode for primitive receivers.
+    Label receiver_is_primitive;
+    __ movq(rcx, args.GetReceiverOperand());
+    __ JumpIfSmi(rcx, &receiver_is_primitive, kConvertJumpDistance);
+    __ JumpIfJSAnyIsNotPrimitive(rcx, rbx, &done_convert);
+    __ bind(&receiver_is_primitive);
+  }
+  // We need to convert the receiver for non-native sloppy mode functions.
+  __ LoadTaggedField(
+      rdx, FieldOperand(rdi, offsetof(JSFunction, shared_function_info_)));
   __ testl(FieldOperand(rdx, offsetof(SharedFunctionInfo, flags_)),
            Immediate(SharedFunctionInfo::Flags::IsNativeBit::kMask |
                      SharedFunctionInfo::Flags::IsStrictBit::kMask));
@@ -2761,7 +3001,7 @@ void Builtins::Generate_CallFunction(MacroAssembler* masm,
   {
     // ----------- S t a t e -------------
     //  -- rax : the number of arguments
-    //  -- rdx : the shared function info.
+    //  -- rcx : the receiver (a primitive, unless mode is kNullOrUndefined).
     //  -- rdi : the function to call (checked to be a JSFunction)
     //  -- rsi : the function context.
     // -----------------------------------
@@ -2771,10 +3011,6 @@ void Builtins::Generate_CallFunction(MacroAssembler* masm,
       __ LoadGlobalProxy(rcx);
     } else {
       Label convert_to_object, convert_receiver;
-      __ movq(rcx, args.GetReceiverOperand());
-      __ JumpIfSmi(rcx, &convert_to_object, kConvertJumpDistance);
-      __ JumpIfJSAnyIsNotPrimitive(rcx, rbx, &done_convert,
-                                   kConvertJumpDistance);
       if (mode != ConvertReceiverMode::kNotNullOrUndefined) {
         Label convert_global_proxy;
         __ JumpIfRoot(rcx, RootIndex::kUndefinedValue, &convert_global_proxy,
@@ -2813,8 +3049,6 @@ void Builtins::Generate_CallFunction(MacroAssembler* masm,
         __ Pop(rax);
         __ SmiUntagUnsigned(rax);
       }
-      __ LoadTaggedField(
-          rdx, FieldOperand(rdi, offsetof(JSFunction, shared_function_info_)));
       __ bind(&convert_receiver);
     }
     __ movq(args.GetReceiverOperand(), rcx);
@@ -2823,7 +3057,6 @@ void Builtins::Generate_CallFunction(MacroAssembler* masm,
 
   // ----------- S t a t e -------------
   //  -- rax : the number of arguments
-  //  -- rdx : the shared function info.
   //  -- rdi : the function to call (checked to be a JSFunction)
   //  -- rsi : the function context.
   // -----------------------------------
@@ -2875,6 +3108,65 @@ void Generate_PushBoundArguments(MacroAssembler* masm) {
     // Save Return Address and Receiver into registers.
     __ Pop(r8);
     __ Pop(r10);
+
+    if constexpr (V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) {
+      // 16-byte stack alignment: the bound arguments are inserted between the
+      // receiver and the existing arguments, while the padding slot (if any)
+      // lives above the existing arguments. An even number of bound arguments
+      // keeps the parity of the argument count, so nothing has to change. An
+      // odd number flips it, so the existing arguments (without the receiver,
+      // which is in r10) have to be moved by one slot.
+      Label repad_done, odd_argc;
+      Register existing = r11;  // Existing arguments without the receiver.
+      Register index = r9;
+      Register value = r12;
+      __ testb(rbx, Immediate(1));
+      __ j(zero, &repad_done);
+      __ leaq(existing, Operand(rax, -kJSArgcReceiverSlots));
+      __ testb(rax, Immediate(1));
+      __ j(not_zero, &odd_argc, Label::kNear);
+
+      // Even argc (no padding slot), odd new argc: grow by one slot, move the
+      // existing arguments down by one slot and turn the topmost slot into
+      // padding.
+      {
+        Label loop, check;
+        __ AllocateStackSpace(kSystemPointerSize);
+        __ Move(index, 0);
+        __ jmp(&check, Label::kNear);
+        __ bind(&loop);
+        __ movq(value, Operand(rsp, index, times_system_pointer_size,
+                               kSystemPointerSize));
+        __ movq(Operand(rsp, index, times_system_pointer_size, 0), value);
+        __ incq(index);
+        __ bind(&check);
+        __ cmpq(index, existing);
+        __ j(less, &loop, Label::kNear);
+        __ movq(Operand(rsp, existing, times_system_pointer_size, 0),
+                Immediate(0));
+        __ jmp(&repad_done);
+      }
+
+      // Odd argc (one padding slot), even new argc: move the existing
+      // arguments up by one slot (the last one overwrites the padding) and
+      // shrink by one slot.
+      __ bind(&odd_argc);
+      {
+        Label loop, check;
+        __ movq(index, existing);
+        __ jmp(&check, Label::kNear);
+        __ bind(&loop);
+        __ movq(value, Operand(rsp, index, times_system_pointer_size, 0));
+        __ movq(
+            Operand(rsp, index, times_system_pointer_size, kSystemPointerSize),
+            value);
+        __ bind(&check);
+        __ decq(index);
+        __ j(greater_equal, &loop, Label::kNear);
+        __ DropStackPadding();
+      }
+      __ bind(&repad_done);
+    }
 
     // Push [[BoundArguments]] to the stack.
     {
@@ -3068,13 +3360,10 @@ enum class OsrSourceTier {
 
 void OnStackReplacement(MacroAssembler* masm, OsrSourceTier source,
                         Register maybe_target_code,
-                        Register expected_param_count) {
+                        Register expected_osr_offset) {
   Label jump_to_optimized_code;
   {
-    // If maybe_target_code is not null, no need to call into runtime. A
-    // precondition here is: if maybe_target_code is an InstructionStream
-    // object, it must NOT be marked_for_deoptimization (callers must ensure
-    // this).
+    // If maybe_target_code is not null, no need to call into runtime.
     __ testq(maybe_target_code, maybe_target_code);
     __ j(not_equal, &jump_to_optimized_code, Label::kNear);
   }
@@ -3082,10 +3371,13 @@ void OnStackReplacement(MacroAssembler* masm, OsrSourceTier source,
   {
     FrameScope scope(masm, StackFrame::INTERNAL);
     // Preserve arguments
-    __ Push(expected_param_count);
+    __ Push(expected_osr_offset);
+    // 16-byte stack alignment: pad the single saved slot.
+    if constexpr (ShouldPadArguments(1)) __ PushTaggedStackPadding();
     __ CallRuntime(Runtime::kCompileOptimizedOSR);
     DCHECK_EQ(maybe_target_code, rax);
-    __ Pop(expected_param_count);
+    if constexpr (ShouldPadArguments(1)) __ DropStackPadding();
+    __ Pop(expected_osr_offset);
   }
 
   // If the code object is null, just return to the caller.
@@ -3104,7 +3396,7 @@ void OnStackReplacement(MacroAssembler* masm, OsrSourceTier source,
   }
 
   const Register scratch(rcx);
-  CHECK(!AreAliased(maybe_target_code, expected_param_count, scratch));
+  CHECK(!AreAliased(maybe_target_code, expected_osr_offset, scratch));
 
   // OSR entry tracing.
   {
@@ -3119,13 +3411,24 @@ void OnStackReplacement(MacroAssembler* masm, OsrSourceTier source,
       FrameScope scope(masm, StackFrame::INTERNAL);
       // Preserve arguments
       __ Push(maybe_target_code);
-      __ Push(expected_param_count);
+      __ Push(expected_osr_offset);
       __ CallRuntime(Runtime::kLogOrTraceOptimizedOSREntry, 0);
-      __ Pop(expected_param_count);
+      __ Pop(expected_osr_offset);
       __ Pop(maybe_target_code);
     }
 
     __ bind(&next);
+  }
+
+  // The code may have been marked for deoptimization since the caller loaded
+  // it, e.g. by a GC during the budget interrupt. Return to the caller in that
+  // case. There are no further runtime calls between here and OSR entry.
+  {
+    Label not_marked;
+    __ TestCodeIsMarkedForDeoptimization(maybe_target_code);
+    __ j(zero, &not_marked, Label::kNear);
+    __ ret(0);
+    __ bind(&not_marked);
   }
 
   if (source == OsrSourceTier::kInterpreter) {
@@ -3134,23 +3437,30 @@ void OnStackReplacement(MacroAssembler* masm, OsrSourceTier source,
     __ leave();
   }
 
-  // Check we are actually jumping to an OSR code object. This among other
-  // things ensures that the object contains deoptimization data below.
+  // Check we are jumping to an OSR code object compiled for this exact
+  // JumpLoop bytecode offset. Since expected_osr_offset >= 0, this also
+  // guarantees osr_offset != BytecodeOffset::None() (-1), ensuring
+  // deoptimization data is present below.
   __ movl(scratch, FieldOperand(maybe_target_code, Code::kOsrOffsetOffset));
-  __ cmpl(scratch, Immediate(BytecodeOffset::None().ToInt()));
-  __ SbxCheck(Condition::not_equal, AbortReason::kExpectedOsrCode);
-
-  // Check the target has a matching parameter count. This ensures that the OSR
-  // code will correctly tear down our frame when leaving.
-  __ movzxwq(scratch,
-             FieldOperand(maybe_target_code, Code::kParameterCountOffset));
-  __ SmiUntag(expected_param_count);
-  __ cmpq(scratch, expected_param_count);
-  __ SbxCheck(Condition::equal, AbortReason::kOsrUnexpectedStackSize);
+  __ SmiUntag(expected_osr_offset);
+  __ cmpl(scratch, expected_osr_offset);
+  __ SbxCheck(Condition::equal, AbortReason::kExpectedOsrCode);
 
   __ LoadProtectedPointerField(
       scratch, FieldOperand(maybe_target_code,
                             Code::kDeoptimizationDataOrInterpreterDataOffset));
+
+  // Check the target OSR code object was compiled for the same BytecodeArray
+  // currently executing on the unoptimized frame. This also guarantees matching
+  // parameter count and frame layout.
+  const Register osr_bytecode = expected_osr_offset;
+  __ LoadProtectedPointerField(
+      osr_bytecode,
+      FieldOperand(scratch, TrustedFixedArray::OffsetOfElementAt(
+                                DeoptimizationData::kOsrBytecodeArrayIndex)));
+  __ cmpq(osr_bytecode,
+          Operand(rbp, UnoptimizedFrameConstants::kBytecodeArrayFromFp));
+  __ SbxCheck(Condition::equal, AbortReason::kOsrUnexpectedBytecodeArray);
 
   // Load the OSR entrypoint offset from the deoptimization data.
   __ SmiUntagField(
@@ -3174,7 +3484,7 @@ void Builtins::Generate_InterpreterOnStackReplacement(MacroAssembler* masm) {
   static_assert(D::kParameterCount == 2);
   OnStackReplacement(masm, OsrSourceTier::kInterpreter,
                      D::MaybeTargetCodeRegister(),
-                     D::ExpectedParameterCountRegister());
+                     D::ExpectedOsrOffsetRegister());
 }
 
 void Builtins::Generate_BaselineOnStackReplacement(MacroAssembler* masm) {
@@ -3184,7 +3494,7 @@ void Builtins::Generate_BaselineOnStackReplacement(MacroAssembler* masm) {
           MemOperand(rbp, BaselineFrameConstants::kContextOffset));
   OnStackReplacement(masm, OsrSourceTier::kBaseline,
                      D::MaybeTargetCodeRegister(),
-                     D::ExpectedParameterCountRegister());
+                     D::ExpectedOsrOffsetRegister());
 }
 
 #ifdef V8_ENABLE_MAGLEV
@@ -3205,10 +3515,13 @@ void Builtins::Generate_MaglevFunctionEntryStackCheck(MacroAssembler* masm,
             kJavaScriptCallNewTargetRegister);
       }
       __ Push(kJavaScriptCallNewTargetRegister);
+      if constexpr (ShouldPadArguments(1)) __ PushTaggedStackPadding();
     }
-    __ Push(rax);
+    // PushArgument pads the single runtime argument.
+    __ PushArgument(rax);
     __ CallRuntime(Runtime::kStackGuardWithGap, 1);
     if (save_new_target) {
+      if constexpr (ShouldPadArguments(1)) __ DropStackPadding();
       __ Pop(kJavaScriptCallNewTargetRegister);
     }
   }
@@ -3231,8 +3544,10 @@ void Generate_RestoreFrameDescriptionRegisters(MacroAssembler* masm,
     __ movdqu(xmm_reg, Operand(frame_description, src_offset));
   }
 
-  // Restore the non-xmm registers from the stack.
-  for (int i = Register::kNumRegisters - 1; i >= 0; i--) {
+  // Restore the non-xmm registers from the stack. Only the base registers
+  // (rax..r15) are saved by Generate_DeoptimizationEntry, see the comment
+  // there.
+  for (int i = kNumBaseRegs - 1; i >= 0; i--) {
     Register r = Register::from_code(i);
     // Do not restore rsp and kScratchRegister.
     if (r == rsp || r == kScratchRegister) continue;
@@ -3420,8 +3735,9 @@ void Builtins::Generate_WasmLiftoffFrameSetup(MacroAssembler* masm) {
   // For the runtime call, we create the following stack layout:
   //
   // [ reserved slot for NativeModule ]  <-- arg[2]
-  // [  ("declared") function index   ]  <-- arg[1] for runtime func.
+  // [     defined function index     ]  <-- arg[1] for runtime func.
   // [       Wasm instance data       ]  <-- arg[0]
+  // [         alignment slot         ]  (if V8_X64_16BYTE_STACK_ALIGNMENT_BOOL)
   // [ ...spilled Wasm parameters...  ]
   // [           calling pc           ]
   // [   WASM_LIFTOFF_SETUP marker    ]
@@ -3432,6 +3748,15 @@ void Builtins::Generate_WasmLiftoffFrameSetup(MacroAssembler* masm) {
   __ Push(calling_pc);
   int offset = SaveWasmParams(masm);
 
+  // Frame marker + calling_pc + 6 GP regs + 6 * 2 FP slots = 20 slots (even),
+  // so the 3 runtime arguments below need one padding slot.
+  static_assert((2 + WasmLiftoffSetupFrameConstants::kNumberOfSavedGpParamRegs +
+                 1 +
+                 WasmLiftoffSetupFrameConstants::kNumberOfSavedFpParamRegs *
+                     (kSimd128Size / kSystemPointerSize)) %
+                    2 ==
+                0);
+  if constexpr (ShouldPadArguments(3)) __ PushTaggedStackPadding();
   // Arguments to the runtime function: instance data, func_index.
   __ Push(kWasmImplicitArgRegister);
   __ SmiTag(func_index);
@@ -3523,6 +3848,14 @@ void Generate_WasmDebugBreakOrTrap(MacroAssembler* masm, DebugBreakKind kind) {
       offset -= kSimd128Size;
       __ movdqu(Operand(rsp, offset), reg);
     }
+    // 1 frame marker + 10 GP registers + 28 FP slots = 39 slots (odd); pad to
+    // keep rsp 16-byte aligned for the runtime call below without shifting
+    // FP-relative register offsets in WasmDebugBreakFrameConstants.
+    constexpr int kSavedSlots =
+        1 + WasmDebugBreakFrameConstants::kNumPushedGpRegisters +
+        kFpStackSize / kSystemPointerSize;
+    constexpr bool kPadFrame = ShouldPadArguments(kSavedSlots);
+    if constexpr (kPadFrame) __ PushTaggedStackPadding();
 
     // Load instance data.
     __ movq(kScratchRegister, Operand(rbp, 0));
@@ -3537,11 +3870,12 @@ void Generate_WasmDebugBreakOrTrap(MacroAssembler* masm, DebugBreakKind kind) {
     if (kind == DebugBreakKind::kTrap) {
       // Reason was pushed before the frame.
       // [rbp+0]=saved rbp, [rbp+8]=return address, [rbp+16]=reason.
-      __ pushq(Operand(rbp, 2 * kSystemPointerSize));
+      __ PushArgument(Operand(rbp, 2 * kSystemPointerSize));
       __ CallRuntime(Runtime::kThrowWasmError, 1);
       __ int3();
     } else {
       __ CallRuntime(Runtime::kWasmDebugBreak, 0);
+      if constexpr (kPadFrame) __ DropStackPadding();
 
       // Restore registers.
       for (DoubleRegister reg : WasmDebugBreakFrameConstants::kPushedFpRegs) {
@@ -3574,6 +3908,30 @@ void LoadJumpBuffer(MacroAssembler* masm, Register stack, bool load_pc) {
     __ jmp(MemOperand(stack, wasm::kStackPcOffset));
   }
   // The stack limit is set separately under the ExecutionAccess lock.
+}
+
+// Returns from the frameless tail of a stack-switching WasmFX builtin (see
+// {Builtins::BypassesReturnAddressPrediction}).
+void ReturnFromStackSwitchingBuiltin(MacroAssembler* masm, Builtin builtin,
+                                     int bytes_to_drop) {
+  if (Builtins::BypassesReturnAddressPrediction(builtin)) {
+    // The caller did not push a return address prediction, so do not consume
+    // one: return via an indirect jump instead of a {ret}.
+    __ PopReturnAddressTo(kScratchRegister);
+    if (bytes_to_drop != 0) __ addq(rsp, Immediate(bytes_to_drop));
+    __ jmp(kScratchRegister);
+  } else {
+    __ ret(bytes_to_drop);
+  }
+}
+
+// The sp saved in a stack's jump buffer is always 16-byte aligned: SwitchStacks
+// and WasmFXSuspend record rsp right after PrepareCallCFunction aligned it.
+// Code that pads pushes after LoadJumpBuffer(..., false) relies on this.
+void AssertJumpBufferSpAligned(MacroAssembler* masm) {
+  if constexpr (V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) {
+    if (v8_flags.debug_code) __ CheckStackAlignment();
+  }
 }
 
 void LoadTargetJumpBuffer(MacroAssembler* masm, Register target_stack) {
@@ -3641,6 +3999,8 @@ void ReloadParentStack(MacroAssembler* masm, Register promise,
                nullptr, no_reg, {promise, return_value, context, parent});
   __ movq(tmp1, MemOperand(parent, wasm::kStackPcOffset));
   LoadJumpBuffer(masm, parent, false);
+  // Callers pad their pushes assuming the restored rsp is 16-byte aligned.
+  AssertJumpBufferSpAligned(masm);
   __ movq(MemOperand(rbp, WasmJspiFrameConstants::kParentReturnAddressOffset),
           tmp1);
 }
@@ -3689,7 +4049,7 @@ void SwitchToAllocatedStack(MacroAssembler* masm, Register wasm_instance,
   __ LoadRootRelative(stack, IsolateData::active_suspender_offset());
   __ movq(stack, FieldOperand(stack, offsetof(WasmSuspenderObject, stack_)));
   SwitchStacks(masm, ExternalReference::wasm_start_stack(), stack, suspend,
-               no_reg, {kWasmImplicitArgRegister, wrapper_buffer});
+               no_reg, {wasm_instance, wrapper_buffer});
   Register target_stack = scratch;
   __ LoadRootRelative(target_stack, IsolateData::active_stack_offset());
   // Save the old stack's rbp in r9, and use it to access the parameters in
@@ -3704,10 +4064,12 @@ void SwitchToAllocatedStack(MacroAssembler* masm, Register wasm_instance,
   // so we could also push 0 directly. In any case we need to push it, because
   // this marks the base of the stack segment for the stack frame iterator.
   __ EnterFrame(StackFrame::WASM_JSPI);
-  int stack_space =
-      WasmJspiFrameConstants::kNumSpillSlots * kSystemPointerSize +
-      JSToWasmWrapperFrameConstants::kWrapperBufferSize;
-  __ AllocateStackSpace(stack_space);
+  constexpr int kStackSlots =
+      WasmJspiFrameConstants::kNumSpillSlots +
+      JSToWasmWrapperFrameConstants::kWrapperBufferSize / kSystemPointerSize;
+  constexpr int kPadding = ArgumentPaddingSlots(
+      TypedFrameConstants::kFixedSlotCountFromFp + kStackSlots);
+  __ AllocateStackSpace((kStackSlots + kPadding) * kSystemPointerSize);
   __ movq(new_wrapper_buffer, rsp);
   // Copy data needed for return handling from old wrapper buffer to new one.
   // kWrapperBufferRefReturnCount will be copied too, because 8 bytes are copied
@@ -3762,9 +4124,16 @@ void SwitchBackAndReturnPromise(MacroAssembler* masm, Register tmp1,
 
   if (mode == wasm::kPromise) {
     __ Move(MemOperand(rbp, WasmJspiFrameConstants::kGCScanSlotCountOffset), 1);
+    // rsp is 16-byte aligned after ReloadParentStack; pad the 1 pushed slot.
+    if constexpr (V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) {
+      __ PushTaggedStackPadding();
+    }
     __ Push(promise);
     __ CallBuiltin(Builtin::kFulfillPromise);
     __ Pop(promise);
+    if constexpr (V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) {
+      __ DropStackPadding();
+    }
   }
 
   __ bind(return_promise);
@@ -3802,10 +4171,17 @@ void GenerateExceptionHandlingLandingPad(MacroAssembler* masm,
   RestoreParentSuspender(masm, r8);
 
   __ Move(MemOperand(rbp, WasmJspiFrameConstants::kGCScanSlotCountOffset), 1);
+  // rsp is 16-byte aligned after ReloadParentStack; pad the 1 pushed slot.
+  if constexpr (V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) {
+    __ PushTaggedStackPadding();
+  }
   __ Push(promise);
   __ LoadRoot(debug_event, RootIndex::kTrueValue);
   __ CallBuiltin(Builtin::kRejectPromise);
   __ Pop(promise);
+  if constexpr (V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) {
+    __ DropStackPadding();
+  }
 
   // Run the rest of the wrapper normally (switch to the old stack,
   // deconstruct the frame, ...).
@@ -3825,8 +4201,12 @@ void JSToWasmWrapperHelper(MacroAssembler* masm, wasm::Promise mode) {
       arraysize(wasm::kFpParamRegisters) * kDoubleSize;
   __ EnterFrame(stack_switch ? StackFrame::WASM_JSPI : StackFrame::JS_TO_WASM);
 
-  __ AllocateStackSpace(WasmJspiFrameConstants::kNumSpillSlots *
-                        kSystemPointerSize);
+  constexpr int kSpillAreaPadding =
+      ArgumentPaddingSlots(TypedFrameConstants::kFixedSlotCountFromFp +
+                           WasmJspiFrameConstants::kNumSpillSlots);
+  __ AllocateStackSpace(
+      (WasmJspiFrameConstants::kNumSpillSlots + kSpillAreaPadding) *
+      kSystemPointerSize);
 
   // Load the implicit argument (instance data or import data) from the frame.
   __ movq(kWasmImplicitArgRegister,
@@ -3863,6 +4243,12 @@ void JSToWasmWrapperHelper(MacroAssembler* masm, wasm::Promise mode) {
       MemOperand(
           wrapper_buffer,
           JSToWasmWrapperFrameConstants::kWrapperBufferStackReturnBufferSize));
+  if constexpr (V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) {
+    // Round the return buffer slot count up to even to keep rsp 16-byte
+    // aligned.
+    __ addq(result_size, Immediate(1));
+    __ andq(result_size, Immediate(~1));
+  }
   __ shlq(result_size, Immediate(kSystemPointerSizeLog2));
 
   // params_start should not alias with any parameter registers.
@@ -3892,17 +4278,18 @@ void JSToWasmWrapperHelper(MacroAssembler* masm, wasm::Promise mode) {
     __ subq(total_space, params_start);
     __ subq(total_space, Immediate(stack_params_offset));
     __ addq(total_space, result_size);
+    if constexpr (V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) {
+      // Account for the optional 8-byte stack parameter alignment padding.
+      __ addq(total_space, Immediate(2 * kSystemPointerSize - 1));
+      __ andq(total_space, Immediate(-2 * kSystemPointerSize));
+    }
 
-    // Compare rsp - total_space with the real stack limit.
-    // Note: rsp - total_space will not underflow because rsp is a valid stack
-    // pointer (far above 0) and total_space is bounded by Wasm limits (~tens of
-    // KiB). Thus, the unsigned comparison (below) against the real stack limit
-    // is safe.
-    Register hypothetical_rsp = kScratchRegister;
-    __ movq(hypothetical_rsp, rsp);
-    __ subq(hypothetical_rsp, total_space);
-    __ cmpq(hypothetical_rsp,
+    // Compare rsp against real_stack_limit + total_space, checking for
+    // unsigned overflow.
+    __ addq(total_space,
             __ StackLimitAsOperand(StackLimitKind::kRealStackLimit));
+    __ j(carry, &stack_overflow);
+    __ cmpq(rsp, total_space);
     __ j(below, &stack_overflow);
   }
 
@@ -3924,6 +4311,14 @@ void JSToWasmWrapperHelper(MacroAssembler* masm, wasm::Promise mode) {
   __ leaq(last_stack_param, MemOperand(params_start, stack_params_offset));
 
   Label loop_start;
+  if constexpr (V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) {
+    // Pad when there is an odd number of 8-byte stack parameter slots.
+    __ movq(kScratchRegister, params_end);
+    __ subq(kScratchRegister, last_stack_param);
+    __ testq(kScratchRegister, Immediate(kSystemPointerSize));
+    __ j(zero, &loop_start, Label::kNear);
+    __ PushTaggedStackPadding();
+  }
   __ bind(&loop_start);
 
   Label finish_stack_params;
@@ -4048,6 +4443,15 @@ void Builtins::Generate_JSToWasmStressSwitchStacksAsm(MacroAssembler* masm) {
 }
 
 void Builtins::Generate_WasmToJsWrapperAsm(MacroAssembler* masm) {
+  // With V8_X64_16BYTE_STACK_ALIGNMENT_BOOL, the saved FP + GP + signature
+  // slots must be even so rsp stays aligned when tail-calling
+  // WasmToJsWrapperCSA.
+  static_assert(
+      !V8_X64_16BYTE_STACK_ALIGNMENT_BOOL ||
+      (arraysize(wasm::kFpParamRegisters) * (kDoubleSize / kSystemPointerSize) +
+       (arraysize(wasm::kGpParamRegisters) - 1) + 1) %
+              2 ==
+          0);
   // Pop the return address into a scratch register and push it later again. The
   // return address has to be on top of the stack after all registers have been
   // pushed, so that the return instruction can find it.
@@ -4075,6 +4479,7 @@ void Builtins::Generate_WasmTrapHandlerLandingPad(MacroAssembler* masm) {
   // Push MessageTemplate::kNone as trap reason for WasmTrapHandlerThrowTrap;
   // the runtime will determine the actual trap reason from the trapping
   // instruction.
+  if constexpr (ShouldPadArguments(1)) __ PushTaggedStackPadding();
   __ Push(Smi::FromInt(static_cast<int>(MessageTemplate::kNone)));
   __ addq(
       kWasmTrapHandlerFaultAddressRegister,
@@ -4103,8 +4508,12 @@ void Builtins::Generate_WasmSuspend(MacroAssembler* masm) {
 
   Register suspender = rax;
 
-  __ AllocateStackSpace(WasmJspiFrameConstants::kNumSpillSlots *
-                        kSystemPointerSize);
+  constexpr int kSpillAreaPadding =
+      ArgumentPaddingSlots(TypedFrameConstants::kFixedSlotCountFromFp +
+                           WasmJspiFrameConstants::kNumSpillSlots);
+  __ AllocateStackSpace(
+      (WasmJspiFrameConstants::kNumSpillSlots + kSpillAreaPadding) *
+      kSystemPointerSize);
   // Set a sentinel value for the spill slots visited by the GC.
   ResetWasmJspiFrameStackSlots(masm);
 
@@ -4148,8 +4557,12 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
 
   Register closure = kJSFunctionRegister;  // rdi
 
-  __ AllocateStackSpace(WasmJspiFrameConstants::kNumSpillSlots *
-                        kSystemPointerSize);
+  constexpr int kSpillAreaPadding =
+      ArgumentPaddingSlots(TypedFrameConstants::kFixedSlotCountFromFp +
+                           WasmJspiFrameConstants::kNumSpillSlots);
+  __ AllocateStackSpace(
+      (WasmJspiFrameConstants::kNumSpillSlots + kSpillAreaPadding) *
+      kSystemPointerSize);
   // Set a sentinel value for the spill slots visited by the GC.
   ResetWasmJspiFrameStackSlots(masm);
 
@@ -4187,8 +4600,10 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
   Register target_stack = rbx;
   __ movq(target_stack,
           FieldOperand(suspender, offsetof(WasmSuspenderObject, stack_)));
+  // Preserve kContextRegister across SwitchStacks; the kThrow path passes it to
+  // Runtime::kThrow (which needs a valid context for Isolate::Throw/debugger).
   SwitchStacks(masm, ExternalReference::wasm_resume_jspi_stack(), target_stack,
-               &suspend, suspender, {target_stack});
+               &suspend, suspender, {target_stack, kContextRegister});
   suspender = no_reg;
 
   // -------------------------------------------
@@ -4203,9 +4618,12 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
     // Pop this frame now. The unwinder expects that the first WASM_JSPI
     // frame is the outermost one.
     __ LeaveFrame(StackFrame::WASM_JSPI);
+    // Enter an INTERNAL frame so Runtime::kThrow sees a valid frame for
+    // WasmReject while keeping WasmToJsWrapper's return PC paired with its
+    // frame.
+    __ EnterFrame(StackFrame::INTERNAL);
     // Forward the onRejected value to kThrow.
-    __ pushq(kReturnRegister0);
-    __ Move(kContextRegister, Smi::zero());
+    __ PushArgument(kReturnRegister0);
     __ CallRuntime(Runtime::kThrow);
   } else {
     // Resume the stack normally.
@@ -4243,7 +4661,7 @@ void Builtins::Generate_WasmFXResume(MacroAssembler* masm) {
   // Return the arg buffer.
   __ movq(kReturnRegister0, WasmFXReturnDescriptor::GetRegisterParameter(0));
   __ LeaveFrame(StackFrame::WASM_STACK_EXIT);
-  __ ret(0);
+  ReturnFromStackSwitchingBuiltin(masm, Builtin::kWasmFXResume, 0);
 }
 
 void Builtins::Generate_WasmFXResumeThrow(MacroAssembler* masm) {
@@ -4270,12 +4688,18 @@ void Builtins::Generate_WasmFXResumeThrow(MacroAssembler* masm) {
                {target_stack, tag, array, trusted_instance_data});
   // Switch to the target stack without restoring the PC.
   LoadJumpBuffer(masm, target_stack, false);
+  AssertJumpBufferSpAligned(masm);
+  if constexpr (ShouldPadArguments(3)) __ PushTaggedStackPadding();
   __ pushq(tag);
   __ pushq(array);
   __ pushq(trusted_instance_data);
   __ jmp(&throw_);
 
   __ bind(&retire_and_throw);
+  if constexpr (ShouldPadArguments(TypedFrameConstants::kFixedSlotCountFromFp +
+                                   3)) {
+    __ PushTaggedStackPadding();
+  }
   __ pushq(tag);
   __ pushq(array);
   __ pushq(trusted_instance_data);
@@ -4296,7 +4720,8 @@ void Builtins::Generate_WasmFXResumeThrow(MacroAssembler* masm) {
   // Return the arg buffer.
   __ Move(kReturnRegister0, WasmFXReturnDescriptor::GetRegisterParameter(0));
   __ LeaveFrame(StackFrame::WASM_STACK_EXIT);
-  __ ret(0);
+  static_assert(WasmFXResumeThrowDescriptor::GetStackParameterCount() == 0);
+  ReturnFromStackSwitchingBuiltin(masm, Builtin::kWasmFXResumeThrow, 0);
 }
 
 void Builtins::Generate_WasmFXResumeThrowRef(MacroAssembler* masm) {
@@ -4343,48 +4768,42 @@ void Builtins::Generate_WasmFXResumeThrowRef(MacroAssembler* masm) {
   // Return the arg buffer.
   __ Move(kReturnRegister0, WasmFXReturnDescriptor::GetRegisterParameter(0));
   __ LeaveFrame(StackFrame::WASM_STACK_EXIT);
-  __ ret(0);
+  static_assert(WasmFXResumeThrowRefDescriptor::GetStackParameterCount() == 0);
+  ReturnFromStackSwitchingBuiltin(masm, Builtin::kWasmFXResumeThrowRef, 0);
 }
 
 void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
   __ EnterFrame(StackFrame::WASM_STACK_EXIT);
-  Register tag = WasmFXSuspendDescriptor::GetRegisterParameter(0);
+  Register tag_index = WasmFXSuspendDescriptor::GetRegisterParameter(0);
   Register cont = WasmFXSuspendDescriptor::GetRegisterParameter(1);
   Register arg_buffer = WasmFXSuspendDescriptor::GetRegisterParameter(2);
-  MemOperand sig(rbp, 2 * kSystemPointerSize);
   Label resume;
-  __ Push(arg_buffer);
   __ Push(cont);
   __ Push(kContextRegister);
   {
     FrameScope scope(masm, StackFrame::MANUAL);
-    __ PrepareCallCFunction(8);
+    __ PrepareCallCFunction(7);
 #ifdef V8_TARGET_OS_WIN
-    __ movq(MemOperand(rsp, 4 * kSystemPointerSize), tag);
+    __ movq(MemOperand(rsp, 4 * kSystemPointerSize), tag_index);
     __ movq(MemOperand(rsp, 5 * kSystemPointerSize), cont);
     __ movq(MemOperand(rsp, 6 * kSystemPointerSize), arg_buffer);
-    __ Move(kScratchRegister, sig);
-    __ movq(MemOperand(rsp, 7 * kSystemPointerSize), kScratchRegister);
 #else
     DCHECK_NE(kCArgRegs[4], cont);
-    __ Move(kCArgRegs[4], tag);
+    __ Move(kCArgRegs[4], tag_index);
     __ Move(kCArgRegs[5], cont);
     __ movq(MemOperand(rsp, 0), arg_buffer);
-    __ Move(kScratchRegister, sig);
-    __ movq(MemOperand(rsp, kSystemPointerSize), kScratchRegister);
 #endif
     __ Move(kCArgRegs[0], ExternalReference::isolate_address());
     __ Move(kCArgRegs[1], rsp);
     __ Move(kCArgRegs[2], rbp);
     __ leaq(kCArgRegs[3], MemOperand(&resume, 0));
-    __ CallCFunction(ExternalReference::wasm_suspend_wasmfx_stack(), 8);
+    __ CallCFunction(ExternalReference::wasm_suspend_wasmfx_stack(), 7);
   }
   Register target_stack = rbx;
   __ Move(target_stack, kReturnRegister0);
   __ Pop(kContextRegister);
   cont = kReturnRegister0;
   __ Pop(cont);
-  __ Pop(arg_buffer);
 
   Label ok;
   // Do not use {JumpIf} for the null check as it emits a {cmpl}.
@@ -4401,13 +4820,13 @@ void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
   __ endbr64();
   __ Move(kReturnRegister0, WasmFXResumeDescriptor::GetRegisterParameter(1));
   __ LeaveFrame(StackFrame::WASM_STACK_EXIT);
-  __ ret(WasmFXSuspendDescriptor::GetStackParameterCount() *
-         kSystemPointerSize);
+  static_assert(WasmFXSuspendDescriptor::GetStackParameterCount() == 0);
+  ReturnFromStackSwitchingBuiltin(masm, Builtin::kWasmFXSuspend, 0);
 }
 
 void Builtins::Generate_WasmFXSwitch(MacroAssembler* masm) {
   __ EnterFrame(StackFrame::WASM_STACK_EXIT);
-  Register tag = WasmFXSwitchDescriptor::GetRegisterParameter(0);
+  Register tag_index = WasmFXSwitchDescriptor::GetRegisterParameter(0);
   Register cont = WasmFXSwitchDescriptor::GetRegisterParameter(1);
   Register target_stack_reg = WasmFXSwitchDescriptor::GetRegisterParameter(2);
   Register arg_buffer_reg = WasmFXSwitchDescriptor::GetRegisterParameter(3);
@@ -4419,14 +4838,14 @@ void Builtins::Generate_WasmFXSwitch(MacroAssembler* masm) {
     FrameScope scope(masm, StackFrame::MANUAL);
     __ PrepareCallCFunction(9);
 #ifdef V8_TARGET_OS_WIN
-    __ movq(MemOperand(rsp, 4 * kSystemPointerSize), tag);
+    __ movq(MemOperand(rsp, 4 * kSystemPointerSize), tag_index);
     __ movq(MemOperand(rsp, 5 * kSystemPointerSize), cont);
     __ movq(MemOperand(rsp, 6 * kSystemPointerSize), target_stack_reg);
     __ movq(MemOperand(rsp, 7 * kSystemPointerSize), arg_buffer_reg);
     __ movq(kScratchRegister, sig_op);
     __ movq(MemOperand(rsp, 8 * kSystemPointerSize), kScratchRegister);
 #else
-    __ Move(kCArgRegs[4], tag);
+    __ Move(kCArgRegs[4], tag_index);
     __ Move(kCArgRegs[5], cont);
     __ movq(MemOperand(rsp, 0), target_stack_reg);
     __ movq(MemOperand(rsp, kSystemPointerSize), arg_buffer_reg);
@@ -4467,7 +4886,11 @@ void Builtins::Generate_WasmFXSwitch(MacroAssembler* masm) {
   __ endbr64();
   __ Move(kReturnRegister0, WasmFXResumeDescriptor::GetRegisterParameter(1));
   __ LeaveFrame(StackFrame::WASM_STACK_EXIT);
-  __ ret(WasmFXSwitchDescriptor::GetStackParameterCount() * kSystemPointerSize);
+  ReturnFromStackSwitchingBuiltin(
+      masm, Builtin::kWasmFXSwitch,
+      AddArgumentPaddingSlots(
+          WasmFXSwitchDescriptor::GetStackParameterCount()) *
+          kSystemPointerSize);
 }
 
 void Builtins::Generate_WasmFXReturn(MacroAssembler* masm) {
@@ -4879,7 +5302,7 @@ void Builtins::Generate_WasmHandleStackOverflow(MacroAssembler* masm) {
     FrameScope scope(masm, StackFrame::MANUAL);
     __ EnterFrame(StackFrame::INTERNAL);
     __ SmiTag(gap);
-    __ pushq(gap);
+    __ PushArgument(gap);
     __ CallRuntime(Runtime::kWasmStackGuard);
     __ LeaveFrame(StackFrame::INTERNAL);
     __ ret(0);
@@ -5344,8 +5767,17 @@ void Generate_DeoptimizationEntry(MacroAssembler* masm,
   }
 
   // Save all general purpose registers, they will later be copied to the
-  // deoptimizer's FrameDescription.
-  static constexpr int kNumberOfRegisters = Register::kNumRegisters;
+  // deoptimizer's FrameDescription. This builtin is in the snapshot and must
+  // run on CPUs without APX_F, so only the base registers are saved: pushing
+  // r16..r31 needs a REX2 prefix, which would #UD there. The register
+  // allocator never hands out r16..r31, so they hold no deopt state.
+  static_assert(
+      (uint64_t{kAllocatableGeneralRegisters.bits()} >> kNumBaseRegs) == 0);
+#if V8_ENABLE_WEBASSEMBLY
+  static_assert((uint64_t{wasm::kLiftoffAssemblerGpCacheRegs.bits()} >>
+                 kNumBaseRegs) == 0);
+#endif  // V8_ENABLE_WEBASSEMBLY
+  static constexpr int kNumberOfRegisters = kNumBaseRegs;
   for (int i = 0; i < kNumberOfRegisters; i++) {
     __ pushq(Register::from_code(i));
   }
@@ -5588,7 +6020,8 @@ void Builtins::Generate_DumpFrame(MacroAssembler* masm) {
     __ movdqu(Operand(rsp, offset), xmm_reg);
   }
 
-  constexpr int kNumberOfRegisters = Register::kNumRegisters;
+  // Base registers only, see Generate_DeoptimizationEntry.
+  constexpr int kNumberOfRegisters = kNumBaseRegs;
   for (int i = 0; i < kNumberOfRegisters; i++) {
     __ pushq(Register::from_code(i));
   }
@@ -5924,8 +6357,14 @@ void Builtins::Generate_InterpreterOnStackReplacement_ToBaseline(
   {
     FrameScope scope(masm, StackFrame::INTERNAL);
     __ pushq(kInterpreterAccumulatorRegister);
-    __ Push(closure);
+    // 16-byte stack alignment: pad the single saved slot, and push the single
+    // runtime argument with PushArgument so that it is padded too. CEntry
+    // drops the argument together with its padding slot; without it, CEntry
+    // would drop the saved accumulator instead.
+    if constexpr (ShouldPadArguments(1)) __ PushTaggedStackPadding();
+    __ PushArgument(closure);
     __ CallRuntime(Runtime::kInstallBaselineCode, 1);
+    if constexpr (ShouldPadArguments(1)) __ DropStackPadding();
     __ popq(kInterpreterAccumulatorRegister);
   }
   // Retry from the start after installing baseline code.

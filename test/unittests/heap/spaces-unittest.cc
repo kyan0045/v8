@@ -428,13 +428,6 @@ TEST_F(SpacesTest, WriteBarriers) {
     MemoryChunk* chunk = MemoryChunk::FromHeapObject(object);
     MutablePage* metadata = MutablePage::FromHeapObject(i_isolate(), object);
 
-    // Marking states.
-    EXPECT_FALSE(chunk->IsMarking());
-    metadata->SetFlagNonExecutable(MemoryChunk::INCREMENTAL_MARKING);
-    EXPECT_TRUE(chunk->IsMarking());
-    metadata->ClearFlagNonExecutable(MemoryChunk::INCREMENTAL_MARKING);
-    EXPECT_FALSE(chunk->IsMarking());
-
     // In young generation for TO space.
     EXPECT_FALSE(chunk->InYoungGeneration());
     metadata->SetFlagNonExecutable(MemoryChunk::TO_PAGE);
@@ -816,7 +809,7 @@ TEST_F(SpacesTest, SemiSpaceNewSpace) {
       heap, heap->InitialSemiSpaceSize(), heap->InitialSemiSpaceSize(),
       heap->InitialSemiSpaceSize());
   MainAllocator allocator(heap->main_thread_local_heap(), new_space.get(),
-                          MainAllocator::kNewGeneration, &allocation_info);
+                          &allocation_info);
   CHECK(new_space->MaximumCapacity());
 
   size_t successful_allocations = 0;
@@ -849,7 +842,7 @@ TEST_F(SpacesTest, PagedNewSpace) {
       heap, heap->InitialSemiSpaceSize(), heap->InitialSemiSpaceSize(),
       heap->InitialSemiSpaceSize());
   MainAllocator allocator(heap->main_thread_local_heap(), new_space.get(),
-                          MainAllocator::kNewGeneration, &allocation_info);
+                          &allocation_info);
   GrowNewSpaceToMaximumCapacity();
 
   size_t successful_allocations = 0;
@@ -877,7 +870,7 @@ TEST_F(SpacesTestWithSmallHeap, OldSpace) {
 
   auto old_space = std::make_unique<OldSpace>(heap);
   MainAllocator allocator(heap->main_thread_local_heap(), old_space.get(),
-                          MainAllocator::kOldGeneration, &allocation_info);
+                          &allocation_info);
   const int obj_size = kMaxRegularHeapObjectSize;
 
   size_t successful_allocations = 0;

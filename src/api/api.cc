@@ -96,7 +96,6 @@
 #include "src/objects/backing-store.h"
 #include "src/objects/contexts.h"
 #include "src/objects/cpp-heap-object-wrapper-inl.h"
-#include "src/objects/embedder-data-array-inl.h"
 #include "src/objects/embedder-data-slot-inl.h"
 #include "src/objects/hash-table-inl.h"
 #include "src/objects/heap-object-set-map-inl.h"
@@ -272,7 +271,7 @@ void i::V8::FatalProcessOutOfMemory(i::Isolate* i_isolate, const char* location,
 
   if (i_isolate->heap()->HasBeenSetUp()) {
     i_isolate->heap()->RecordStats(&heap_stats);
-    i_isolate->heap()->ReportStatsAsCrashKeys(heap_stats);
+    Heap::ReportStatsAsCrashKeys(heap_stats);
 
     if (i_isolate->thread_id() == base::ThreadId::Current()) {
       i_isolate->ReportStackAsCrashKey();
@@ -351,7 +350,7 @@ class ArrayBufferAllocator : public v8::ArrayBuffer::Allocator {
   }
 
   void* AllocateUninitialized(size_t length) override {
-    return Allocate(length);
+    return allocator_->AllocateUninitialized(length);
   }
 
   void Free(void* data, size_t length) override {
@@ -964,60 +963,43 @@ static_assert(i::Internals::kEmbedderDataSlotSize == i::kEmbedderDataSlotSize);
 static_assert(i::Internals::kEmbedderDataSlotCppHeapPointerOffset ==
               i::EmbedderDataSlot::kCppHeapPointerOffset);
 
-static i::DirectHandle<i::EmbedderDataArray> EmbedderDataFor(
-    Context* context, int index, const char* location) {
-  auto env = Utils::OpenDirectHandle(context);
+static void CheckEmbedderDataIndex(int index, const char* location) {
   i::Isolate* i_isolate = i::Isolate::Current();
   i::DisallowJavascriptExecutionDebugOnly no_execution(i_isolate);
   i::DisallowExceptionsDebugOnly no_exceptions(i_isolate);
-  Utils::ApiCheck(i::IsNativeContext(*env), location, "Not a native context");
   Utils::ApiCheck(index >= 0, location, "Negative index");
-  // TODO(ishell): remove cast once embedder_data slot has a proper type.
-  i::DirectHandle<i::EmbedderDataArray> data(
-      i::Cast<i::EmbedderDataArray>(env->embedder_data()), i_isolate);
-  Utils::ApiCheck(index < data->length(), location, "Index too large");
-  return data;
+  Utils::ApiCheck(index < V8_EMBEDDER_DATA_ARRAY_SIZE, location,
+                  "Index too large");
 }
 
 uint32_t Context::GetNumberOfEmbedderDataFields() {
-  auto context = Utils::OpenDirectHandle(this);
-  i::DisallowJavascriptExecutionDebugOnly no_execution;
-  i::DisallowExceptionsDebugOnly no_exceptions;
-  Utils::ApiCheck(i::IsNativeContext(*context),
-                  "Context::GetNumberOfEmbedderDataFields",
-                  "Not a native context");
-  // TODO(ishell): remove cast once embedder_data slot has a proper type.
-  return static_cast<uint32_t>(
-      i::Cast<i::EmbedderDataArray>(context->embedder_data())->length());
+  return V8_EMBEDDER_DATA_ARRAY_SIZE;
 }
 
 v8::Local<v8::Value> Context::SlowGetEmbedderData(int index) {
   const char* location = "v8::Context::GetEmbedderData()";
-  i::DirectHandle<i::EmbedderDataArray> data =
-      EmbedderDataFor(this, index, location);
-  if (data.is_null()) return {};
+  CheckEmbedderDataIndex(index, location);
+  i::DirectHandle<i::NativeContext> context = Utils::OpenDirectHandle(this);
   i::Isolate* i_isolate = i::Isolate::Current();
   return Utils::ToLocal(i::direct_handle(
-      i::EmbedderDataSlot(*data, index).load_tagged(), i_isolate));
+      i::EmbedderDataSlot(*context, index).load_tagged(), i_isolate));
 }
 
 v8::Local<v8::Data> Context::SlowGetEmbedderDataV2(int index) {
   const char* location = "v8::Context::GetEmbedderDataV2()";
-  i::DirectHandle<i::EmbedderDataArray> data =
-      EmbedderDataFor(this, index, location);
-  if (data.is_null()) return {};
+  CheckEmbedderDataIndex(index, location);
+  i::DirectHandle<i::NativeContext> context = Utils::OpenDirectHandle(this);
   i::Isolate* i_isolate = i::Isolate::Current();
   return Utils::ToLocal(i::direct_handle(
-      i::EmbedderDataSlot(*data, index).load_tagged(), i_isolate));
+      i::EmbedderDataSlot(*context, index).load_tagged(), i_isolate));
 }
 
 void Context::SetEmbedderDataV3(int index, v8::Local<Data> value) {
   const char* location = "v8::Context::SetEmbedderDataV3()";
-  i::DirectHandle<i::EmbedderDataArray> data =
-      EmbedderDataFor(this, index, location);
-  if (data.is_null()) return;
+  CheckEmbedderDataIndex(index, location);
+  i::DirectHandle<i::NativeContext> context = Utils::OpenDirectHandle(this);
   auto val = Utils::OpenDirectHandle(*value);
-  i::EmbedderDataSlot::store_tagged(*data, index, *val);
+  i::EmbedderDataSlot::store_tagged(*context, index, *val);
   DCHECK_EQ(*Utils::OpenDirectHandle(*value),
             *Utils::OpenDirectHandle(*GetEmbedderDataV2(index)));
 }
@@ -1025,14 +1007,13 @@ void Context::SetEmbedderDataV3(int index, v8::Local<Data> value) {
 void* Context::GetAlignedPointerFromEmbedderData(int index,
                                                  EmbedderDataTypeTag tag) {
   const char* location = "v8::Context::GetAlignedPointerFromEmbedderData()";
+  CheckEmbedderDataIndex(index, location);
   i::Isolate* i_isolate = i::Isolate::Current();
   i::HandleScope handle_scope(i_isolate);
-  i::DirectHandle<i::EmbedderDataArray> data =
-      EmbedderDataFor(this, index, location);
-  if (data.is_null()) return nullptr;
+  i::DirectHandle<i::NativeContext> context = Utils::OpenDirectHandle(this);
   void* result;
   Utils::ApiCheck(
-      i::EmbedderDataSlot(*data, index)
+      i::EmbedderDataSlot(*context, index)
           .ToAlignedPointer(i_isolate, &result, ToExternalPointerTag(tag)),
       location, "Pointer is not aligned");
   return result;
@@ -1041,13 +1022,12 @@ void* Context::GetAlignedPointerFromEmbedderData(int index,
 void* Context::SlowGetAlignedPointerFromEmbedderData(int index,
                                                      CppHeapPointerTag tag) {
   const char* location = "v8::Context::GetAlignedPointerFromEmbedderData()";
+  CheckEmbedderDataIndex(index, location);
   i::Isolate* i_isolate = i::Isolate::Current();
   i::HandleScope handle_scope(i_isolate);
-  i::DirectHandle<i::EmbedderDataArray> data =
-      EmbedderDataFor(this, index, location);
-  if (data.is_null()) return nullptr;
+  i::DirectHandle<i::NativeContext> context = Utils::OpenDirectHandle(this);
   void* result;
-  Utils::ApiCheck(i::EmbedderDataSlot(*data, index)
+  Utils::ApiCheck(i::EmbedderDataSlot(*context, index)
                       .ToAlignedPointer(i_isolate, &result, tag),
                   location, "Pointer is not aligned");
   return result;
@@ -1056,12 +1036,11 @@ void* Context::SlowGetAlignedPointerFromEmbedderData(int index,
 void Context::SetAlignedPointerInEmbedderDataV2(int index, void* value,
                                                 EmbedderDataTypeTag tag) {
   const char* location = "v8::Context::SetAlignedPointerInEmbedderDataV2()";
+  CheckEmbedderDataIndex(index, location);
   i::Isolate* i_isolate = i::Isolate::Current();
-  i::DirectHandle<i::EmbedderDataArray> data =
-      EmbedderDataFor(this, index, location);
-  if (data.is_null()) return;
+  i::DirectHandle<i::NativeContext> context = Utils::OpenDirectHandle(this);
   bool ok = i::EmbedderDataSlot::store_aligned_pointer(
-      i_isolate, data, index, value, ToExternalPointerTag(tag));
+      i_isolate, context, index, value, ToExternalPointerTag(tag));
   Utils::ApiCheck(ok, location, "Pointer is not aligned");
   DCHECK_EQ(value, GetAlignedPointerFromEmbedderData(index, tag));
 }
@@ -1069,12 +1048,11 @@ void Context::SetAlignedPointerInEmbedderDataV2(int index, void* value,
 void Context::SetAlignedPointerInEmbedderDataInternalV2(int index, void* value,
                                                         CppHeapPointerTag tag) {
   const char* location = "v8::Context::SetAlignedPointerInEmbedderDataV2()";
+  CheckEmbedderDataIndex(index, location);
   i::Isolate* i_isolate = i::Isolate::Current();
-  i::DirectHandle<i::EmbedderDataArray> data =
-      EmbedderDataFor(this, index, location);
-  if (data.is_null()) return;
-  bool ok = i::EmbedderDataSlot(*data, index)
-                .store_aligned_pointer(i_isolate, *data, value, tag);
+  i::DirectHandle<i::NativeContext> context = Utils::OpenDirectHandle(this);
+  bool ok = i::EmbedderDataSlot(*context, index)
+                .store_aligned_pointer(i_isolate, *context, value, tag);
   Utils::ApiCheck(ok, location, "Pointer is not aligned");
 }
 
@@ -2112,8 +2090,9 @@ std::vector<int> Script::GetProducedCompileHints() const {
   if (!IsUndefined(maybe_array_list)) {
     i::Tagged<i::ArrayList> array_list =
         i::Cast<i::ArrayList>(maybe_array_list);
-    result.reserve(array_list->length());
-    for (int i = 0; i < array_list->length(); ++i) {
+    const uint32_t array_list_len = array_list->length().value();
+    result.reserve(array_list_len);
+    for (uint32_t i = 0; i < array_list_len; ++i) {
       i::Tagged<i::Object> item = array_list->get(i);
       CHECK(IsSmi(item));
       result.push_back(i::Smi::ToInt(item));
@@ -2143,8 +2122,9 @@ std::vector<int> CompileHintsCollector::GetCompileHints(
   if (!IsUndefined(maybe_array_list)) {
     i::Tagged<i::ArrayList> array_list =
         i::Cast<i::ArrayList>(maybe_array_list);
-    result.reserve(array_list->length());
-    for (int i = 0; i < array_list->length(); ++i) {
+    const uint32_t array_list_len = array_list->length().value();
+    result.reserve(array_list_len);
+    for (uint32_t i = 0; i < array_list_len; ++i) {
       i::Tagged<i::Object> item = array_list->get(i);
       CHECK(IsSmi(item));
       result.push_back(i::Smi::ToInt(item));
@@ -4197,11 +4177,6 @@ MaybeLocal<Uint32> Value::ToUint32(Local<Context> context) const {
       Utils::ToMaybeLocal(i::Object::ToUint32(i_isolate, obj)).As<Uint32>());
 }
 
-// Note: This method is deprecated.
-i::Isolate* i::IsolateFromNeverReadOnlySpaceObject(i::Address obj) {
-  return i::Isolate::Current();
-}
-
 bool i::ShouldThrowOnError(i::Isolate* i_isolate) {
   return i::GetShouldThrow(i_isolate, Nothing<i::ShouldThrow>()) ==
          i::ShouldThrow::kThrowOnError;
@@ -5086,7 +5061,17 @@ Maybe<bool> SetPrototypeImpl(v8::Object* this_, Local<Context> context,
     // Convert Just(false) to Just(true).
     return Just(true);
   }
-  // Wasm object or other kind of special object not supported here.
+#if V8_ENABLE_WEBASSEMBLY
+  if (i::IsWasmObject(*self)) {
+    EnterV8NoScriptNoExceptionScope api_scope(i_isolate);
+    auto result = i::JSReceiver::SetPrototype(i_isolate, self, value_obj,
+                                              from_javascript, i::kDontThrow);
+    // Convert Just(false) to Nothing.
+    if (!result.FromJust()) return {};
+    return result;
+  }
+#endif  // V8_ENABLE_WEBASSEMBLY
+  // Other kind of special object not supported here.
   return {};
 }
 
@@ -5573,8 +5558,7 @@ V8_INLINE void* GetAlignedPointerFromEmbedderDataInCreationContextImpl(
     native_context = context->native_context();
   }
 
-  // The code below mostly mimics Context::GetAlignedPointerFromEmbedderData()
-  // but it doesn't try to expand the EmbedderDataArray instance.
+  // The code below mimics Context::GetAlignedPointerFromEmbedderData().
   i::DisallowGarbageCollection no_gc;
 
   // This macro requires a real Isolate while |i_isolate_for_sandbox| might be
@@ -5582,20 +5566,16 @@ V8_INLINE void* GetAlignedPointerFromEmbedderDataInCreationContextImpl(
   i::DisallowJavascriptExecutionDebugOnly no_execution;
   i::DisallowExceptionsDebugOnly no_exceptions;
 
-  // TODO(ishell): remove cast once embedder_data slot has a proper type.
-  i::Tagged<i::EmbedderDataArray> data =
-      i::Cast<i::EmbedderDataArray>(native_context->embedder_data());
-  if (V8_LIKELY(static_cast<unsigned>(index) <
-                static_cast<unsigned>(data->length()))) {
+  if (V8_LIKELY(static_cast<unsigned>(index) < V8_EMBEDDER_DATA_ARRAY_SIZE)) {
     void* result;
-    Utils::ApiCheck(i::EmbedderDataSlot(data, index)
+    Utils::ApiCheck(i::EmbedderDataSlot(native_context, index)
                         .ToAlignedPointer(i_isolate, &result, tag),
                     location, "Pointer is not aligned");
     return result;
   }
   // Bad index, report an API error.
   Utils::ApiCheck(index >= 0, location, "Negative index");
-  Utils::ApiCheck(index < i::kEmbedderDataArrayMaxLength, location,
+  Utils::ApiCheck(index < V8_EMBEDDER_DATA_ARRAY_SIZE, location,
                   "Index too large");
   return nullptr;
 }
@@ -5834,6 +5814,20 @@ ScriptOrigin Function::GetScriptOrigin() const {
   return v8::ScriptOrigin(Local<Value>());
 }
 
+Local<Value> Function::GetScriptName() const {
+  auto self = Utils::OpenDirectHandle(this);
+  i::Isolate* i_isolate = i::Isolate::Current();
+  if (!IsJSFunction(*self)) {
+    return ToApiHandle<Primitive>(i_isolate->factory()->undefined_value());
+  }
+  auto func = i::Cast<i::JSFunction>(self);
+  if (i::Tagged<i::Script> script;
+      i::TryCast<i::Script>(func->shared()->script(), &script)) {
+    return Utils::ToLocal(i::direct_handle(script->name(), i_isolate));
+  }
+  return ToApiHandle<Primitive>(i_isolate->factory()->undefined_value());
+}
+
 const int Function::kLineOffsetNotFound = -1;
 
 int Function::GetScriptLineNumber() const {
@@ -5876,8 +5870,9 @@ Location Function::GetScriptLocation() const {
   if (i::IsScript(shared->script())) {
     i::DirectHandle<i::Script> script(i::Cast<i::Script>(shared->script()),
                                       i::Isolate::Current());
-    return {i::Script::GetLineNumber(script, shared->StartPosition()),
-            i::Script::GetColumnNumber(script, shared->StartPosition())};
+    i::Script::PositionInfo info;
+    i::Script::GetPositionInfo(script, shared->StartPosition(), &info);
+    return {info.line, info.column};
   }
   return {-1, -1};
 }
@@ -6490,9 +6485,23 @@ bool v8::V8::Initialize(const int build_config) {
         kV8EnableChecks ? "ENABLED" : "DISABLED");
   }
 
+  const bool kEmbedderSupportLa57 = (build_config & kSupportLa57) != 0;
+#if defined(V8_SUPPORT_LA57) && V8_SUPPORT_LA57
+  const bool kV8SupportLa57 = true;
+#else
+  const bool kV8SupportLa57 = false;
+#endif
+  if (kEmbedderSupportLa57 != kV8SupportLa57) {
+    FATAL(
+        "Embedder-vs-V8 build configuration mismatch. On embedder side "
+        "V8_SUPPORT_LA57 is %s while on V8 side it's %s.",
+        kEmbedderSupportLa57 ? "ENABLED" : "DISABLED",
+        kV8SupportLa57 ? "ENABLED" : "DISABLED");
+  }
+
   // TODO(ishell, 455600234): check that
-  // V8_TARGET_ARCH_ARM64/PPC64/MIPS64/LOONG64 on embedder side matches the ones
-  // on V8 side.
+  // V8_TARGET_ARCH_X64/ARM64/PPC64/MIPS64/LOONG64 on embedder side matches the
+  // ones on V8 side.
 
   i::V8::Initialize();
   if (!cppgc::IsInitialized()) {
@@ -6784,6 +6793,7 @@ static i::DirectHandle<ObjectType> CreateEnvironment(
 
       proxy_template->SetInternalFieldCount(
           global_template->InternalFieldCount());
+      proxy_constructor->set_class_name(global_constructor->class_name());
 
       // Migrate security handlers from global_template to
       // proxy_template.  Temporarily removing access check
@@ -7281,9 +7291,8 @@ void Context::SetMicrotaskQueue(v8::MicrotaskQueue* queue) {
                   "Cannot set Microtask Queue with an entered context");
   auto* mq = static_cast<i::MicrotaskQueue*>(queue);
   context->set_microtask_queue(i_isolate, mq);
-  // Invalidate the EnqueueMicrotask cache if it references this context.
   if (i_isolate->current_microtask_native_context() == *context) {
-    i_isolate->set_current_microtask_native_context(i::Smi::zero());
+    i_isolate->ClearCurrentMicrotaskQueueCache();
   }
 }
 
@@ -8198,15 +8207,8 @@ v8::RegExp::Flags v8::RegExp::GetFlags() const {
   return RegExp::Flags(static_cast<int>(obj->flags()));
 }
 
-MaybeLocal<v8::Object> v8::RegExp::Exec(Local<Context> context,
-                                        Local<v8::String> subject) {
-  Local<Value> result;
-  if (!ExecV2(context, subject).ToLocal(&result)) return {};
-  return result.UnsafeAs<Object>();
-}
-
-MaybeLocal<v8::Value> v8::RegExp::ExecV2(Local<Context> context,
-                                         Local<v8::String> subject) {
+MaybeLocal<v8::Value> v8::RegExp::Exec(Local<Context> context,
+                                       Local<v8::String> subject) {
   PrepareForExecutionScope api_scope{context, RCCId::kAPI_RegExp_Exec};
 
   i::Isolate* i_isolate = api_scope.i_isolate();
@@ -8985,9 +8987,7 @@ OwnedBuffer CompiledWasmModule::Serialize() {
   if (!wasm_serializer.SerializeNativeModule(buffer.as_span())) {
     return {};
   }
-  START_ALLOW_USE_DEPRECATED()
   return {buffer.ReleaseData(), buffer_size};
-  END_ALLOW_USE_DEPRECATED()
 #else
   UNREACHABLE();
 #endif  // V8_ENABLE_WEBASSEMBLY
@@ -9000,10 +9000,6 @@ std::span<const uint8_t> CompiledWasmModule::GetWireBytesRef() {
 #else
   UNREACHABLE();
 #endif  // V8_ENABLE_WEBASSEMBLY
-}
-
-Local<ArrayBuffer> v8::WasmMemoryObject::Buffer() {
-  return GetBuffer().UnsafeAs<ArrayBuffer>();
 }
 
 Local<ArrayBufferBase> v8::WasmMemoryObject::GetBuffer() {
@@ -9164,6 +9160,7 @@ bool v8::ArrayBufferBase::IsShared() const {
 }
 
 bool v8::ArrayBufferBase::IsDetachable() const {
+  if (IsImmutable()) return false;
   return Utils::OpenDirectHandle(this)->is_detachable();
 }
 
@@ -9426,10 +9423,6 @@ std::unique_ptr<BackingStore> v8::ArrayBuffer::NewResizableBackingStore(
       static_cast<v8::BackingStore*>(backing_store.release()));
 }
 
-Local<ArrayBuffer> v8::ArrayBufferView::Buffer() {
-  return GetBuffer().UnsafeAs<ArrayBuffer>();
-}
-
 Local<ArrayBufferBase> v8::ArrayBufferView::GetBuffer() {
   auto obj = Utils::OpenDirectHandle(this);
   i::Isolate* i_isolate = i::Isolate::Current();
@@ -9576,6 +9569,24 @@ static_assert(v8::TypedArray::kMaxByteLength == i::JSTypedArray::kMaxByteLength,
 
 TYPED_ARRAYS_BASE(TYPED_ARRAY_NEW)
 #undef TYPED_ARRAY_NEW
+
+MaybeLocal<Uint8Array> Uint8Array::MaybeNew(Isolate* v8_isolate,
+                                            std::span<const uint8_t> data) {
+  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(v8_isolate);
+  ApiRuntimeCallStatsScope rcs_scope(i_isolate, RCCId::kAPI_Uint8Array_New);
+  EnterV8NoScriptNoExceptionScope api_scope(i_isolate);
+  if (data.size() > kMaxLength) {
+    return {};
+  }
+  i::DirectHandle<i::JSTypedArray> obj;
+  if (!i_isolate->factory()
+           ->NewJSTypedArrayWithData(i::kExternalUint8Array, data.data(),
+                                     data.size())
+           .ToHandle(&obj)) {
+    return {};
+  }
+  return Utils::ToLocalUint8Array(obj);
+}
 
 // TODO(v8:11111): Support creating length tracking DataViews via the API.
 Local<DataView> DataView::New(Local<ArrayBufferBase> array_buffer,
@@ -10086,7 +10097,7 @@ void Isolate::SetEmbedderRootsHandler(EmbedderRootsHandler* handler) {
 
 CppHeap* Isolate::GetCppHeap() const {
   const i::Isolate* i_isolate = reinterpret_cast<const i::Isolate*>(this);
-  return i_isolate->heap()->cpp_heap();
+  return i_isolate->heap()->v8_cpp_heap();
 }
 
 void Isolate::SetReleaseCppHeapCallbackForTesting(
@@ -10248,14 +10259,8 @@ void Isolate::Initialize(Isolate* v8_isolate,
   i_isolate->set_api_external_references(params.external_references);
   i_isolate->set_allow_atomics_wait(params.allow_atomics_wait);
 
-  CppHeap* cpp_heap = params.cpp_heap;
-  if (!cpp_heap) {
-    cpp_heap =
-        CppHeap::Create(i::V8::GetCurrentPlatform(), CppHeapCreateParams{{}})
-            .release();
-  }
-
-  i_isolate->heap()->ConfigureHeap(params.constraints, *cpp_heap);
+  i_isolate->heap()->ConfigureHeap(params.constraints,
+                                   std::unique_ptr<CppHeap>(params.cpp_heap));
   if (params.constraints.stack_limit() != nullptr) {
     uintptr_t limit =
         reinterpret_cast<uintptr_t>(params.constraints.stack_limit());
@@ -10717,8 +10722,13 @@ void Isolate::RemoveCallCompletedCallback(CallCompletedCallback callback) {
 }
 
 void Isolate::SetPromiseHook(PromiseHook hook) {
+#ifdef V8_ENABLE_PROMISE_HOOKS
   i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(this);
   i_isolate->SetPromiseHook(hook);
+#else
+  Utils::ApiCheck(hook == nullptr, "v8::Isolate::SetPromiseHook",
+                  "V8 was compiled without Promise hooks");
+#endif
 }
 
 void Isolate::SetPromiseRejectCallback(PromiseRejectCallback callback) {
@@ -10810,16 +10820,6 @@ void Isolate::SetMetricsRecorder(
   i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(this);
   i_isolate->metrics_recorder()->SetEmbedderRecorder(i_isolate,
                                                      metrics_recorder);
-}
-
-void Isolate::SetAddCrashKeyCallback(AddCrashKeyCallback) {
-  // Deprecated no-op.
-}
-
-void Isolate::SetCrashKeyStringCallbacks(AllocateCrashKeyStringCallback alloc,
-                                         SetCrashKeyStringCallback set) {
-  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(this);
-  i_isolate->SetCrashKeyStringCallbacks(alloc, set);
 }
 
 void Isolate::LowMemoryNotification() {
@@ -11018,12 +11018,8 @@ CALLBACK_SETTER(AllowWasmCodeGenerationCallback,
                 AllowWasmCodeGenerationCallback, allow_wasm_code_gen_callback)
 
 CALLBACK_SETTER(WasmModuleCallback, WasmModuleCallback, wasm_module_callback)
-CALLBACK_SETTER(WasmModuleCallback, ExtensionCallback,
-                deprecated_wasm_module_callback)
 CALLBACK_SETTER(WasmInstanceCallback, WasmInstanceCallback,
                 wasm_instance_callback)
-CALLBACK_SETTER(WasmInstanceCallback, ExtensionCallback,
-                deprecated_wasm_instance_callback)
 
 CALLBACK_SETTER(WasmStreamingCallback, WasmStreamingCallback,
                 wasm_streaming_callback)
@@ -11138,7 +11134,8 @@ void Isolate::RemoveMessageListeners(MessageCallback callback) {
   i::DisallowGarbageCollection no_gc;
   i::Tagged<i::ArrayList> listeners = i_isolate->heap()->message_listeners();
   i::ReadOnlyRoots roots(i_isolate);
-  for (int i = 0; i < listeners->length(); i++) {
+  const uint32_t listeners_len = listeners->length().value();
+  for (uint32_t i = 0; i < listeners_len; i++) {
     if (i::IsUndefined(listeners->get(i))) {
       continue;  // skip deleted ones
     }

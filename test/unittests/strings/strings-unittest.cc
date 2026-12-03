@@ -1852,11 +1852,11 @@ TEST_F(StringsTest, HashArrayIndexStrings) {
   i::Isolate* isolate = i_isolate();
 
   i::HashSeed seed(isolate);
-  CHECK_EQ(Name::HashBits::decode(StringHasher::MakeArrayIndexHash(
+  CHECK_EQ(Name::Hash::HashBits::decode(StringHasher::MakeArrayIndexHash(
                0 /* value */, 1 /* length */, seed)),
            isolate->factory()->zero_string()->hash());
 
-  CHECK_EQ(Name::HashBits::decode(StringHasher::MakeArrayIndexHash(
+  CHECK_EQ(Name::Hash::HashBits::decode(StringHasher::MakeArrayIndexHash(
                1 /* value */, 1 /* length */, seed)),
            isolate->factory()->one_string()->hash());
 
@@ -2229,6 +2229,7 @@ TEST_F(StringsUninitializedTest,
             "Array.from(iter)\n");
         CHECK(result.IsEmpty());
         CHECK(try_catch.HasTerminated());
+        isolate->CancelTerminateExecution();
       }
       isolate->Dispose();
     }

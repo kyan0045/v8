@@ -47,7 +47,6 @@ static bool IsPropertyNameFeedback(Tagged<MaybeObject> feedback) {
   Tagged<Symbol> symbol = Cast<Symbol>(heap_object);
   ReadOnlyRoots roots = GetReadOnlyRoots();
   return symbol != roots.uninitialized_symbol() &&
-         symbol != roots.mega_dom_symbol() &&
          symbol != roots.megamorphic_symbol();
 }
 
@@ -685,13 +684,6 @@ void FeedbackNexus::ConfigureHomomorphic(
   SetFeedback(*maps, UPDATE_WRITE_BARRIER, *handler, UPDATE_WRITE_BARRIER);
 }
 
-void FeedbackNexus::ConfigureMegaDOM(const MaybeObjectDirectHandle& handler) {
-  DisallowGarbageCollection no_gc;
-  Tagged<MaybeObject> sentinel = MegaDOMSentinel();
-
-  SetFeedback(sentinel, SKIP_WRITE_BARRIER, *handler, UPDATE_WRITE_BARRIER);
-}
-
 bool FeedbackNexus::ConfigureMegamorphic(IcCheckType property_type) {
   DisallowGarbageCollection no_gc;
   Tagged<MaybeObject> sentinel = MegamorphicSentinel();
@@ -755,10 +747,6 @@ InlineCacheState FeedbackNexus::ic_state() const {
       if (feedback == MegamorphicSentinel()) {
         return InlineCacheState::MEGAMORPHIC;
       }
-      if (feedback == MegaDOMSentinel()) {
-        DCHECK(IsLoadICKind(kind()));
-        return InlineCacheState::MEGADOM;
-      }
       if (feedback.IsWeakOrCleared()) {
         // Don't check if the map is cleared.
         return InlineCacheState::MONOMORPHIC;
@@ -779,7 +767,7 @@ InlineCacheState FeedbackNexus::ic_state() const {
           Tagged<Object> extra_object = extra.GetHeapObjectAssumeStrong();
           Tagged<WeakFixedArray> extra_array =
               Cast<WeakFixedArray>(extra_object);
-          return extra_array->ulength().value() > 2
+          return extra_array->length().value() > 2
                      ? InlineCacheState::POLYMORPHIC
                      : InlineCacheState::MONOMORPHIC;
         }
@@ -1044,7 +1032,7 @@ void FeedbackNexus::ConfigureCloneObject(
       const uint32_t kMaxElements = v8_flags.max_valid_polymorphic_map_count *
                                     kCloneObjectPolymorphicEntrySize;
       DirectHandle<WeakFixedArray> array = Cast<WeakFixedArray>(feedback);
-      const uint32_t array_len = array->ulength().value();
+      const uint32_t array_len = array->length().value();
       uint32_t i = 0;
       for (; i < array_len; i += kCloneObjectPolymorphicEntrySize) {
         Tagged<MaybeObject> feedback_map = array->get(i);
@@ -1115,6 +1103,10 @@ void FeedbackNexus::SetSpeculationMode(SpeculationMode mode) {
 
 void FeedbackNexus::NextSpeculationMode(SpeculationMode mode) {
   SpeculationMode cur = GetSpeculationMode();
+  // Code compiled with {mode} does not deopt for this reason. A repeated deopt
+  // comes from code compiled before the first one (e.g. another function that
+  // inlined the same call site), so keep the current mode.
+  if (cur == mode) return;
   if (cur == SpeculationMode::kAllowSpeculation) {
     SetSpeculationMode(mode);
   } else {
@@ -1226,20 +1218,6 @@ int FeedbackNexus::ExtractMaps(MapHandles* maps) const {
   }
 
   return found;
-}
-
-MaybeObjectHandle FeedbackNexus::ExtractMegaDOMHandler() {
-  DCHECK(ic_state() == InlineCacheState::MEGADOM);
-  DisallowGarbageCollection no_gc;
-
-  auto pair = GetFeedbackPair();
-  Tagged<MaybeObject> maybe_handler = pair.second;
-  if (!maybe_handler.IsCleared()) {
-    MaybeObjectHandle handler = config()->NewHandle(maybe_handler);
-    return handler;
-  }
-
-  return MaybeObjectHandle();
 }
 
 MaybeObjectDirectHandle FeedbackNexus::ExtractHomomorphicHandler() {
@@ -1562,7 +1540,7 @@ void FeedbackIterator::Advance() {
 void FeedbackIterator::AdvancePolymorphic() {
   CHECK(!done_);
   CHECK_EQ(state_, kPolymorphic);
-  const uint32_t length = polymorphic_feedback_->ulength().value();
+  const uint32_t length = polymorphic_feedback_->length().value();
   Tagged<HeapObject> heap_object;
 
   DCHECK_GE(index_, 0);

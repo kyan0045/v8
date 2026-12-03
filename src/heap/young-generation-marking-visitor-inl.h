@@ -28,7 +28,7 @@ YoungGenerationMarkingVisitor<marking_mode>::YoungGenerationMarkingVisitor(
       isolate_(heap->isolate()),
       marking_worklists_local_(
           heap->minor_mark_sweep_collector()->marking_worklists(),
-          CppHeap::From(heap->cpp_heap())->CreateCppMarkingState()),
+          heap->cpp_heap()->CreateCppMarkingState()),
       ephemeron_table_list_local_(
           *heap->minor_mark_sweep_collector()->ephemeron_table_list()),
       shortcut_strings_(heap->CanShortcutStringsDuringGC(
@@ -90,9 +90,7 @@ size_t YoungGenerationMarkingVisitor<marking_mode>::VisitEphemeronHashTable(
 template <YoungGenerationMarkingVisitationMode marking_mode>
 void YoungGenerationMarkingVisitor<marking_mode>::VisitExternalPointer(
     Tagged<HeapObject> host, ExternalPointerSlot slot) {
-  // With sticky mark-bits the host object was already marked (old).
-  DCHECK_IMPLIES(!v8_flags.sticky_mark_bits,
-                 HeapLayout::InYoungGeneration(host));
+  DCHECK(HeapLayout::InYoungGeneration(host));
   DCHECK(!slot.tag_range().IsEmpty());
   DCHECK(!IsSharedExternalPointerType(slot.tag_range()));
   Address maybe_extension = kNullAddress;

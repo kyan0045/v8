@@ -243,6 +243,19 @@ struct GraphBuilder {
   TurnTaggedSignedInputIntoSmi(OpIndex value, MemoryRepresentation rep,
                                WriteBarrierKind write_barrier);
 
+  void FinalizeLoopIfBackedge(BasicBlock* block) {
+    // If this used to be a backedge, we need to turn the loop header into a
+    // regular block.
+    if (block->control() == BasicBlock::Control::kGoto) {
+      Block* target = Map(block->SuccessorAt(0));
+      if (target->IsLoop() && target->IsBound()) {
+        DCHECK(block->SuccessorAt(0)->IsLoopHeader());
+        DCHECK_GE(block->rpo_number(), block->SuccessorAt(0)->rpo_number());
+        __ FinalizeLoop(target);
+      }
+    }
+  }
+
   OpIndex Process(Node* node, BasicBlock* block,
                   const base::SmallVector<int, 16>& predecessor_permutation,
                   V<EagerFrameState>& dominating_frame_state,
@@ -259,16 +272,7 @@ std::optional<BailoutReason> GraphBuilder::Run() {
   for (BasicBlock* block : *schedule.rpo_order()) {
     Block* target_block = Map(block);
     if (!__ Bind(target_block)) {
-      // If this used to be a backedge, we need to turn the loop header into a
-      // regular block.
-      if (block->control() == BasicBlock::Control::kGoto) {
-        Block* target = Map(block->SuccessorAt(0));
-        if (target->IsLoop() && target->IsBound()) {
-          DCHECK(block->SuccessorAt(0)->IsLoopHeader());
-          DCHECK_GT(block->rpo_number(), block->SuccessorAt(0)->rpo_number());
-          __ FinalizeLoop(target);
-        }
-      }
+      FinalizeLoopIfBackedge(block);
       continue;
     }
 
@@ -334,7 +338,10 @@ std::optional<BailoutReason> GraphBuilder::Run() {
     }
     // We have terminated this block with `Unreachable`, so we stop generation
     // here and continue with the next block.
-    if (!__ current_block()) continue;
+    if (!__ current_block()) {
+      FinalizeLoopIfBackedge(block);
+      continue;
+    }
 
     if (Node* node = block->control_input()) {
       if (V8_UNLIKELY(node->InputCount() >=
@@ -493,10 +500,16 @@ OpIndex GraphBuilder::Process(
     }
 
     case IrOpcode::kPhi: {
+      MachineRepresentation machine_rep = PhiRepresentationOf(op);
+      if (machine_rep == MachineRepresentation::kNone) {
+        // A Phi with MachineRepresentation::kNone has Type::None() and is
+        // therefore unreachable.
+        __ Unreachable();
+        return OpIndex::Invalid();
+      }
       int input_count = op->ValueInputCount();
       RegisterRepresentation rep =
-          RegisterRepresentation::FromMachineRepresentation(
-              PhiRepresentationOf(op));
+          RegisterRepresentation::FromMachineRepresentation(machine_rep);
       if (__ current_block()->IsLoop()) {
         DCHECK_EQ(input_count, 2);
         return __ PendingLoopPhi(Map(node->InputAt(0)), rep);
@@ -1038,6 +1051,8 @@ OpIndex GraphBuilder::Process(
       return __ Convert(Map(node->InputAt(0)),
                         ConvertOp::Kind::kNumberOrOddball,
                         ConvertOp::Kind::kSmi);
+    case IrOpcode::kChangeTaggedToTaggedPointer:
+      return __ ConvertToHeapObject(Map(node->InputAt(0)));
 
     case IrOpcode::kCheckedTaggedToTaggedSigned: {
       DCHECK(dominating_frame_state.valid());
@@ -2043,7 +2058,7 @@ OpIndex GraphBuilder::Process(
 
     case IrOpcode::kLoadRootRegister:
       // Inlined usage of wasm root register operation in JS.
-      return assembler.ReduceLoadRootRegister();
+      return __ LoadRootRegister();
 
     case IrOpcode::kStringCharCodeAt:
       return __ StringCharCodeAt(Map(node->InputAt(0)), Map(node->InputAt(1)));
@@ -2228,8 +2243,11 @@ OpIndex GraphBuilder::Process(
 
       } else {
         DCHECK(dominating_frame_state.valid());
-        __ DeoptimizeIfNot(check, dominating_frame_state,
-                           DeoptimizeReason::kOutOfBounds,
+        DeoptimizeReason reason =
+            (params.flags() & CheckBoundsFlag::kSpeculativeBoundsCheck)
+                ? DeoptimizeReason::kSpeculativeBoundsCheckFailed
+                : DeoptimizeReason::kOutOfBounds;
+        __ DeoptimizeIfNot(check, dominating_frame_state, reason,
                            params.check_parameters().feedback());
       }
       return index;
@@ -2480,8 +2498,15 @@ OpIndex GraphBuilder::Process(
 
       V<Context> context = Map(n.Context());
 
-      const FastApiCallParameters* parameters =
-          FastApiCallParameters::Create(c_function, __ graph_zone());
+      const bool needs_eager_frame_state =
+          fast_api_call::NeedsEagerFrameState(c_function.signature);
+      OptionalV<EagerFrameState> eager_frame_state =
+          needs_eager_frame_state
+              ? OptionalV<EagerFrameState>(dominating_frame_state)
+              : OptionalV<EagerFrameState>::Nullopt();
+
+      const FastApiCallParameters* parameters = FastApiCallParameters::Create(
+          c_function, params.feedback(), __ graph_zone());
 
       // There is one return in addition to the return value of the C function,
       // which indicates if a fast API call actually happened.
@@ -2498,7 +2523,7 @@ OpIndex GraphBuilder::Process(
 
       ThrowingScope throwing_scope(this, block, is_final_control);
       V<Tuple<Word32, Any>> fast_call_result =
-          __ FastApiCall(frame_state, data_argument, context,
+          __ FastApiCall(frame_state, eager_frame_state, data_argument, context,
                          base::VectorOf(arguments), parameters, out_reps);
 
       V<Word32> result_state = __ template Projection<0>(fast_call_result);
@@ -2510,8 +2535,8 @@ OpIndex GraphBuilder::Process(
       IF (UNLIKELY(
               __ Word32Equal(result_state, FastApiCallOp::kFailureValue))) {
         // We need to generate a fallback (both fast and slow call) in case
-        // the generated code might fail, in case e.g. a Smi was passed where
-        // a JSObject was expected and an error must be thrown.
+        // the generated code might fail, e.g. when a number is out of range for
+        // an [EnforceRange] parameter and an error must be thrown.
         // None of this usually holds true for Wasm functions with
         // primitive types only, so we avoid generating an extra branch here.
 

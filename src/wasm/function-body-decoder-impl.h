@@ -277,6 +277,7 @@ std::pair<HeapType, uint32_t> read_heap_type(Decoder* decoder,
       case kNoneCode:
       case kNoExternCode:
       case kExternRefCode:
+        if (is_shared) detected->add_shared();
         return {HeapType::from_code(code, is_shared), length};
       case kNoExnCode:
       case kExnRefCode:
@@ -346,6 +347,7 @@ std::pair<HeapType, uint32_t> read_heap_type(Decoder* decoder,
               HeapType::from_code(code, is_shared).name().c_str());
           return {kWasmBottom, 0};
         }
+        detected->add_shared();
         return {HeapType::from_code(code, is_shared), length};
       }
       case kExactCode: {
@@ -467,6 +469,7 @@ std::pair<ValueType, uint32_t> read_value_type(Decoder* decoder,
             HeapType::from_code(code, SharedFlag{false}).name().c_str());
         return {kWasmBottom, 0};
       }
+      detected->add_shared();
       return {ValueType::RefNull(HeapType::from_code(code, SharedFlag{false})),
               1};
     }
@@ -3660,6 +3663,26 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
     return 1;
   }
 
+  // Interfaces that do not specialize codegen per simple opcode (e.g.,
+  // validation via `EmptyInterfaceBase`) share one handler per signature (~23
+  // instead of ~123) and force-inline `BuildSimpleOperator` into each handler.
+  // This shrinks the decoder and avoids LLVM IPSCCP breaking tail calls when an
+  // internal-linkage `BuildSimpleOperator` always returns `1`.
+  static constexpr bool kShareSimpleOpcodeHandlers = []() {
+    if constexpr (requires { Interface::kShareSimpleOpcodeHandlers; }) {
+      return Interface::kShareSimpleOpcodeHandlers;
+    }
+    return false;
+  }();
+
+#define BUILD_SIMPLE_SIG_HANDLER(sig, ...)           \
+  DECODE(SimpleOperator_##sig) {                     \
+    V8_INLINE_STATEMENT                              \
+    return BuildSimpleOperator(opcode, __VA_ARGS__); \
+  }
+  FOREACH_SIGNATURE(BUILD_SIMPLE_SIG_HANDLER)
+#undef BUILD_SIMPLE_SIG_HANDLER
+
 #define BUILD_SIMPLE_OPCODE(op, _, sig, ...) \
   DECODE(op) { return BuildSimpleOperator_##sig(kExpr##op); }
   FOREACH_SIMPLE_NON_CONST_OPCODE(BUILD_SIMPLE_OPCODE)
@@ -5227,10 +5250,21 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
 
   static constexpr OpcodeHandler GetOpcodeHandlerTableEntry(size_t idx) {
     DECODE_IMPL(Nop);
-#define BUILD_SIMPLE_OPCODE(op, ...) DECODE_IMPL(op);
+#define BUILD_SIMPLE_OPCODE(op, _, sig, ...)       \
+  if constexpr (kShareSimpleOpcodeHandlers) {      \
+    DECODE_IMPL2(kExpr##op, SimpleOperator_##sig); \
+  } else {                                         \
+    DECODE_IMPL(op);                               \
+  }
     FOREACH_SIMPLE_NON_CONST_OPCODE(BUILD_SIMPLE_OPCODE)
 #undef BUILD_SIMPLE_OPCODE
-#define BUILD_SIMPLE_EXTENDED_CONST_OPCODE(op, ...) DECODE_IMPL_CONST(op);
+#define BUILD_SIMPLE_EXTENDED_CONST_OPCODE(op, _, sig, ...) \
+  if constexpr (kShareSimpleOpcodeHandlers &&               \
+                decoding_mode != kConstantExpression) {     \
+    DECODE_IMPL_CONST2(kExpr##op, SimpleOperator_##sig);    \
+  } else {                                                  \
+    DECODE_IMPL_CONST(op);                                  \
+  }
     FOREACH_SIMPLE_EXTENDED_CONST_OPCODE(BUILD_SIMPLE_EXTENDED_CONST_OPCODE)
 #undef BUILD_SIMPLE_EXTENDED_CONST_OPCODE
     DECODE_IMPL(Block);
@@ -6823,9 +6857,10 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
       DCHECK(opcode == kExprBrOnCastFail || opcode == kExprBrOnCastDescEqFail);
       // The branch type is set based on the source type immediate (independent
       // of the actual stack value). If the target type is nullable, the branch
-      // type is non-nullable.
+      // type is non-nullable. Do not call Forward(obj, stack_value(1)) here:
+      // Forward may emit a narrowing type annotation (e.g. non-null when
+      // flags.res_is_null), which is only valid on the failing branch.
       Push(flags.res_is_null ? src_type.AsNonNull() : src_type);
-      CALL_INTERFACE_IF_OK_AND_REACHABLE(Forward, obj, stack_value(1));
 
       if (!VALIDATE(
               (TypeCheckBranch<PushBranchValues::kYes, RewriteStackTypes::kYes>(
@@ -6856,6 +6891,7 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
                        TypeCheckAlwaysSucceeds(obj, target_type.heap_type()))) {
           // The branch can still be taken on null.
           if (obj.type.is_nullable() && !null_succeeds) {
+            CALL_INTERFACE(Forward, obj, stack_value(1));
             CALL_INTERFACE(BrOnNull, obj, branch_depth.depth, true,
                            &result_on_fallthrough);
             c->br_merge()->reached = true;
@@ -8473,14 +8509,17 @@ class WasmFullDecoder : public WasmDecoder<ValidationTag, decoding_mode> {
   static constexpr ValidationTag validate = {};
 };
 
-class EmptyInterface {
+template <typename Subclass,
+          typename ValidationTagT = Decoder::FullValidationTag>
+class EmptyInterfaceBase {
  public:
-  using ValidationTag = Decoder::FullValidationTag;
+  using ValidationTag = ValidationTagT;
   static constexpr DecodingMode decoding_mode = kFunctionBody;
   static constexpr bool kUsesPoppedArgs = false;
+  static constexpr bool kShareSimpleOpcodeHandlers = true;
   using Value = ValueBase<ValidationTag>;
   using Control = ControlBase<Value, ValidationTag>;
-  using FullDecoder = WasmFullDecoder<ValidationTag, EmptyInterface>;
+  using FullDecoder = WasmFullDecoder<ValidationTag, Subclass>;
 
 #define DEFINE_EMPTY_CALLBACK(name, ...) \
   void name(FullDecoder* decoder, ##__VA_ARGS__) {}

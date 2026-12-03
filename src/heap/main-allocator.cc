@@ -7,7 +7,6 @@
 #include <optional>
 
 #include "src/base/logging.h"
-#include "src/base/strong-alias.h"
 #include "src/common/globals.h"
 #include "src/execution/vm-state-inl.h"
 #include "src/execution/vm-state.h"
@@ -27,20 +26,7 @@
 namespace v8 {
 namespace internal {
 
-constexpr MainAllocator::BlackAllocation MainAllocator::ComputeBlackAllocation(
-    MainAllocator::IsNewGeneration is_new_generation) {
-  if (is_new_generation == kNewGeneration) {
-    return BlackAllocation::kAlwaysDisabled;
-  }
-  if (v8_flags.sticky_mark_bits) {
-    // Allocate black on all non-young spaces.
-    return BlackAllocation::kAlwaysEnabled;
-  }
-  return BlackAllocation::kEnabledOnMarking;
-}
-
 MainAllocator::MainAllocator(LocalHeap* local_heap, SpaceWithLinearArea* space,
-                             IsNewGeneration is_new_generation,
                              LinearAllocationArea* allocation_info)
     : local_heap_(local_heap),
       isolate_heap_(local_heap->heap()),
@@ -49,7 +35,6 @@ MainAllocator::MainAllocator(LocalHeap* local_heap, SpaceWithLinearArea* space,
                                                   : &owned_allocation_info_),
       allocator_policy_(space->CreateAllocatorPolicy(this)),
       supports_extending_lab_(allocator_policy_->SupportsExtendingLAB()),
-      black_allocation_(ComputeBlackAllocation(is_new_generation)),
       young_pending_allocations_(
           space->identity() == NEW_SPACE
               ? isolate_heap_->young_pending_allocations()
@@ -70,7 +55,6 @@ MainAllocator::MainAllocator(Heap* heap, SpaceWithLinearArea* space, InGCTag)
       allocation_info_(&owned_allocation_info_),
       allocator_policy_(space->CreateAllocatorPolicy(this)),
       supports_extending_lab_(false),
-      black_allocation_(BlackAllocation::kAlwaysDisabled),
       young_pending_allocations_(nullptr) {
   DCHECK(!allocation_counter_.has_value());
   DCHECK(!linear_area_original_data_.has_value());
@@ -83,7 +67,8 @@ Address MainAllocator::AlignTopForTesting(AllocationAlignment alignment,
   int filler_size = GetFillToAlign(top(), alignment);
 
   if (filler_size + offset) {
-    space_heap()->CreateFillerObjectAt(top(), filler_size + offset);
+    space_heap()->CreateFillerObjectAt(top(), filler_size + offset,
+                                       GetExecutability(identity()));
     allocation_info().IncrementTop(filler_size + offset);
   }
 
@@ -104,10 +89,10 @@ AllocationResult MainAllocator::AllocateRawForceAlignmentForTesting(
 }
 
 bool MainAllocator::IsBlackAllocationEnabled() const {
-  if (black_allocation_ == BlackAllocation::kAlwaysDisabled) return false;
-  if (black_allocation_ == BlackAllocation::kAlwaysEnabled) return true;
-  DCHECK_EQ(black_allocation_, BlackAllocation::kEnabledOnMarking);
-  return space_heap()->incremental_marking()->black_allocation();
+  // Use the space heap to check whether black allocation is enabled. For shared
+  // space this might be different from the LocalHeap's heap.
+  return identity() != NEW_SPACE && !in_gc() &&
+         space_heap()->incremental_marking()->black_allocation();
 }
 
 void MainAllocator::AddAllocationObserver(AllocationObserver* observer) {
@@ -181,7 +166,8 @@ void MainAllocator::InvokeAllocationObservers(Address soon_object,
 
     // Ensure that there is a valid object
     space_heap()->CreateFillerObjectAt(soon_object,
-                                       static_cast<int>(size_in_bytes));
+                                       static_cast<int>(size_in_bytes),
+                                       GetExecutability(identity()));
 
 #if DEBUG
     // Ensure that allocation_info_ isn't modified during one of the
@@ -238,7 +224,8 @@ void MainAllocator::MakeLinearAllocationAreaIterable() {
   Address current_limit = limit();
   if (current_top != current_limit) {
     space_heap()->CreateFillerObjectAt(
-        current_top, static_cast<int>(current_limit - current_top));
+        current_top, static_cast<int>(current_limit - current_top),
+        GetExecutability(identity()));
   }
 }
 
@@ -442,8 +429,6 @@ int MainAllocator::GetMaximumFillToAlign(AllocationAlignment alignment) {
       UNREACHABLE();
   }
 }
-
-AllocationSpace MainAllocator::identity() const { return space_->identity(); }
 
 bool MainAllocator::is_main_thread() const {
   return !in_gc() && local_heap()->is_main_thread();
@@ -895,7 +880,9 @@ bool PagedSpaceAllocatorPolicy::TryAllocationFromFreeList(
       end = limit;
     } else {
       DCHECK(allocator_->is_main_thread());
-      space_heap()->CreateFillerObjectAt(limit, static_cast<int>(end - limit));
+      DCHECK_EQ(NEW_SPACE, allocator_->identity());
+      space_heap()->CreateFillerObjectAt(limit, static_cast<int>(end - limit),
+                                         Executability::NOT_EXECUTABLE);
     }
   }
   SetLinearAllocationArea(start, limit, end);
@@ -918,12 +905,13 @@ bool PagedSpaceAllocatorPolicy::TryExtendLAB(int size_in_bytes) {
       allocator_->ComputeLimit(current_top, max_limit, size_in_bytes);
   allocator_->ExtendLAB(new_limit);
   DCHECK(allocator_->is_main_thread());
+  DCHECK_EQ(NEW_SPACE, allocator_->identity());
   space_heap()->CreateFillerObjectAt(new_limit,
-                                     static_cast<int>(max_limit - new_limit));
+                                     static_cast<int>(max_limit - new_limit),
+                                     Executability::NOT_EXECUTABLE);
   NormalPage* page = NormalPage::FromAddress(current_top);
   // No need to create a black allocation area since new space doesn't use
   // black allocation.
-  DCHECK_EQ(NEW_SPACE, allocator_->identity());
   space_->AddRangeToActiveSystemPages(page, current_limit, new_limit);
   return true;
 }

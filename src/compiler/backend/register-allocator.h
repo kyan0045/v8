@@ -117,6 +117,13 @@ class LifetimePosition final {
     return LifetimePosition(Start().value_ - kHalfStep);
   }
 
+  // Returns this position if it is already a gap position, or the gap END of
+  // the current instruction otherwise.
+  LifetimePosition RoundDownToGap() const {
+    DCHECK(IsValid());
+    return IsGapPosition() ? *this : FullStart().End();
+  }
+
   // Constructs the lifetime position which does not correspond to any
   // instruction.
   LifetimePosition() : value_(-1) {}
@@ -227,11 +234,6 @@ class RegisterAllocationData final : public ZoneObject {
   };
   using PhiMap = ZoneMap<int, PhiMapValue*>;
 
-  struct DelayedReference {
-    ReferenceMap* map;
-    InstructionOperand* operand;
-  };
-  using DelayedReferences = ZoneVector<DelayedReference>;
   using RangesWithPreassignedSlots =
       ZoneVector<std::pair<TopLevelLiveRange*, int>>;
 
@@ -243,7 +245,6 @@ class RegisterAllocationData final : public ZoneObject {
   const ZoneVector<TopLevelLiveRange*>& live_ranges() const {
     return live_ranges_;
   }
-  ZoneVector<TopLevelLiveRange*>& live_ranges() { return live_ranges_; }
   const ZoneVector<TopLevelLiveRange*>& fixed_live_ranges() const {
     return fixed_live_ranges_;
   }
@@ -251,9 +252,6 @@ class RegisterAllocationData final : public ZoneObject {
     return fixed_live_ranges_;
   }
   ZoneVector<TopLevelLiveRange*>& fixed_float_live_ranges() {
-    return fixed_float_live_ranges_;
-  }
-  const ZoneVector<TopLevelLiveRange*>& fixed_float_live_ranges() const {
     return fixed_float_live_ranges_;
   }
   ZoneVector<TopLevelLiveRange*>& fixed_double_live_ranges() {
@@ -265,12 +263,8 @@ class RegisterAllocationData final : public ZoneObject {
   ZoneVector<TopLevelLiveRange*>& fixed_simd128_live_ranges() {
     return fixed_simd128_live_ranges_;
   }
-  const ZoneVector<TopLevelLiveRange*>& fixed_simd128_live_ranges() const {
-    return fixed_simd128_live_ranges_;
-  }
   ZoneVector<SparseBitVector*>& live_in_sets() { return live_in_sets_; }
   ZoneVector<SparseBitVector*>& live_out_sets() { return live_out_sets_; }
-  DelayedReferences& delayed_references() { return delayed_references_; }
   InstructionSequence* code() const { return code_; }
   // This zone is for data structures only needed during register allocation
   // phases.
@@ -330,10 +324,6 @@ class RegisterAllocationData final : public ZoneObject {
 
   TickCounter* tick_counter() { return tick_counter_; }
 
-  ZoneMap<TopLevelLiveRange*, AllocatedOperand*>& slot_for_const_range() {
-    return slot_for_const_range_;
-  }
-
  private:
   Zone* const allocation_zone_;
   Frame* const frame_;
@@ -348,7 +338,6 @@ class RegisterAllocationData final : public ZoneObject {
   ZoneVector<TopLevelLiveRange*> fixed_float_live_ranges_;
   ZoneVector<TopLevelLiveRange*> fixed_double_live_ranges_;
   ZoneVector<TopLevelLiveRange*> fixed_simd128_live_ranges_;
-  DelayedReferences delayed_references_;
   BitVector* assigned_registers_;
   BitVector* assigned_double_registers_;
   BitVector* fixed_register_use_;
@@ -357,7 +346,6 @@ class RegisterAllocationData final : public ZoneObject {
   RangesWithPreassignedSlots preassigned_slot_ranges_;
   ZoneVector<ZoneVector<LiveRange*>> spill_state_;
   TickCounter* const tick_counter_;
-  ZoneMap<TopLevelLiveRange*, AllocatedOperand*> slot_for_const_range_;
 };
 
 // Representation of the non-empty interval [start,end[.
@@ -961,7 +949,7 @@ class V8_EXPORT_PRIVATE LiveRange : public NON_EXPORTED_BASE(ZoneObject) {
   // This allows cheap splitting and merging of `LiveRange`s.
   base::Vector<UsePosition*> positions_span_;
 
-  TopLevelLiveRange* top_level_;
+  TopLevelLiveRange* const top_level_;
   // TODO(dlehmann): Remove linked list fully and instead use only the
   // `TopLevelLiveRange::children_` vector. This requires API changes to
   // `SplitAt` and `AttachToNext`, as they need access to a vector iterator.
@@ -1253,8 +1241,8 @@ class ConstraintBuilder final : public ZoneObject {
   InstructionSequence* code() const { return data()->code(); }
   Zone* allocation_zone() const { return data()->allocation_zone(); }
 
-  void AllocateFixed(UnallocatedOperand* operand, int pos, bool is_tagged,
-                     bool is_input, bool is_output);
+  void AllocateFixed(UnallocatedOperand* operand, bool is_input,
+                     bool is_output);
   void MeetRegisterConstraints(const InstructionBlock* block);
   void MeetConstraintsBefore(int index);
   void MeetConstraintsAfter(int index);
@@ -1283,7 +1271,6 @@ class LiveRangeBuilder final : public ZoneObject {
   RegisterAllocationData* data() const { return data_; }
   InstructionSequence* code() const { return data()->code(); }
   Zone* allocation_zone() const { return data()->allocation_zone(); }
-  Zone* code_zone() const { return code()->zone(); }
   const RegisterConfiguration* config() const { return data()->config(); }
   ZoneVector<SparseBitVector*>& live_in_sets() const {
     return data()->live_in_sets();
@@ -1610,13 +1597,11 @@ class ReferenceMapPopulator final : public ZoneObject {
   ReferenceMapPopulator(const ReferenceMapPopulator&) = delete;
   ReferenceMapPopulator& operator=(const ReferenceMapPopulator&) = delete;
 
-  // Phase 9: compute values for pointer maps.
+  // Phase 9: compute tagged spill slots for call safepoints.
   void PopulateReferenceMaps();
 
  private:
   RegisterAllocationData* data() const { return data_; }
-
-  bool SafePointsAreInOrder() const;
 
   RegisterAllocationData* const data_;
 };

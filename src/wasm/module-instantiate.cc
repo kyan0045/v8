@@ -61,7 +61,7 @@ void CreateMapForType(Isolate* isolate, const WasmModule* module,
   // Try to find the canonical map for this type in the isolate store.
   DirectHandle<WeakFixedArray> canonical_rtts =
       direct_handle(isolate->heap()->wasm_canonical_rtts(), isolate);
-  DCHECK_GT(canonical_rtts->ulength().value(), canonical_type_index.index);
+  DCHECK_GT(canonical_rtts->length().value(), canonical_type_index.index);
   Tagged<MaybeObject> maybe_canonical_map =
       canonical_rtts->get(canonical_type_index.index);
   if (!maybe_canonical_map.IsCleared()) {
@@ -82,7 +82,7 @@ void CreateMapForType(Isolate* isolate, const WasmModule* module,
                  shared_space_isolate->wasm_shared_canonical_types_mutex());
     DirectHandle<WeakFixedArray> shared_canonical_rtts(
         shared_space_isolate->heap()->wasm_shared_canonical_rtts(), isolate);
-    DCHECK_GT(shared_canonical_rtts->ulength().value(),
+    DCHECK_GT(shared_canonical_rtts->length().value(),
               canonical_type_index.index);
     Tagged<MaybeObject> maybe_shared_canonical_map =
         shared_canonical_rtts->get(canonical_type_index.index);
@@ -369,7 +369,7 @@ bool ResolveBoundJSFastApiFunction(const wasm::CanonicalSig* expected_sig,
   if (IsJSBoundFunction(*callable)) {
     auto bound_target = Cast<JSBoundFunction>(callable);
     // Nested bound functions and arguments not supported yet.
-    if (bound_target->bound_arguments()->ulength().value() > 0) {
+    if (bound_target->bound_arguments()->length().value() > 0) {
       return false;
     }
     if (IsJSBoundFunction(bound_target->bound_target_function())) {
@@ -447,7 +447,14 @@ WellKnownImport CheckForWellKnownImport(
   if (trusted_instance_data.is_null()) return kGeneric;
   // Check for plain JS functions.
   if (IsJSFunction(*callable)) {
-    Tagged<SharedFunctionInfo> sfi = Cast<JSFunction>(*callable)->shared();
+    Tagged<JSFunction> func = Cast<JSFunction>(*callable);
+    if (func->native_context() != trusted_instance_data->native_context()) {
+      // Inlined well-known imports execute and throw errors in the Wasm
+      // instance's native context, so do not inline functions from other
+      // realms.
+      return kGeneric;
+    }
+    Tagged<SharedFunctionInfo> sfi = func->shared();
     if (!sfi->HasBuiltinId()) return kGeneric;
     // This needs to be a separate switch because it allows other cases than
     // the one below. Merging them would be invalid, because we would then
@@ -503,7 +510,7 @@ WellKnownImport CheckForWellKnownImport(
   // is {Function.prototype.call}, and which only binds a receiver.
   if (!IsJSBoundFunction(*callable)) return kGeneric;
   auto bound = Cast<JSBoundFunction>(callable);
-  if (bound->bound_arguments()->ulength().value() != 0) return kGeneric;
+  if (bound->bound_arguments()->length().value() != 0) return kGeneric;
   if (!IsJSFunction(bound->bound_target_function())) return kGeneric;
   Tagged<SharedFunctionInfo> sfi =
       Cast<JSFunction>(bound->bound_target_function())->shared();
@@ -513,7 +520,14 @@ WellKnownImport CheckForWellKnownImport(
   // we have special-cased support.
   Tagged<Object> bound_this = bound->bound_this();
   if (!IsJSFunction(bound_this)) return kGeneric;
-  sfi = Cast<JSFunction>(bound_this)->shared();
+  Tagged<JSFunction> bound_this_func = Cast<JSFunction>(bound_this);
+  if (bound_this_func->native_context() !=
+      trusted_instance_data->native_context()) {
+    // Inlined well-known imports execute and throw errors in the Wasm
+    // instance's native context, so do not inline functions from other realms.
+    return kGeneric;
+  }
+  sfi = bound_this_func->shared();
   Isolate* isolate = Isolate::Current();
   if (v8_flags.wasm_fast_api && sfi->IsApiFunction()) {
     Tagged<FunctionTemplateInfo> api_func_data = sfi->api_func_data();
@@ -745,10 +759,14 @@ WellKnownImport CheckForWellKnownImport(
 ResolvedWasmImport::ResolvedWasmImport(
     DirectHandle<WasmTrustedInstanceData> trusted_instance_data, int func_index,
     DirectHandle<JSReceiver> callable, wasm::CanonicalValueType expected_type,
-    const wasm::CanonicalSig* expected_sig, WellKnownImport preknown_import) {
+    const wasm::CanonicalSig* expected_sig, WellKnownImport preknown_import)
+    : expected_arity_(static_cast<uint16_t>(expected_sig->parameter_count())) {
+  static_assert(wasm::kV8MaxWasmFunctionParams <= kMaxUInt16);
   SetCallable(Isolate::Current(), callable);
   kind_ = ComputeKind(trusted_instance_data, func_index, expected_type,
                       expected_sig, preknown_import);
+  DCHECK_IMPLIES(!IsJSFunctionKind(kind_),
+                 expected_arity_ == expected_sig->parameter_count());
   // When the import is a WasmSuspendingObject, the inner callable should be a
   // JS callable, which is checked by the constructor. But it can be corrupted
   // later and replaced with a wasm function. This leads to an invalid state
@@ -796,10 +814,10 @@ ImportCallKind ResolvedWasmImport::ComputeKind(
     DCHECK(IsJSFunction(*callable_));
 #ifdef DEBUG
     Tagged<SharedFunctionInfo> shared = Cast<JSFunction>(*callable_)->shared();
+    // Tier-up re-resolves without {preknown_import} and must reach the same
+    // arity and kind below.
     DCHECK_EQ(shared->internal_formal_parameter_count_without_receiver(),
               expected_sig->parameter_count());
-    // Tier-up re-resolves without {preknown_import} and must reach the same
-    // kind below.
     DCHECK(is_strict(shared->language_mode()) || shared->native());
 #endif
     if (preknown_import == WellKnownImport::kConfigureAllPrototypes) {
@@ -893,6 +911,9 @@ ImportCallKind ResolvedWasmImport::ComputeKind(
       // Class constructor will throw anyway.
       return ImportCallKind::kUseCallBuiltin;
     }
+
+    expected_arity_ =
+        shared->internal_formal_parameter_count_without_receiver();
 
     if (is_strict(shared->language_mode()) || shared->native()) {
       return ImportCallKind::kJSFunctionUndefinedReceiver;
@@ -1092,7 +1113,7 @@ MaybeDirectHandle<WasmInstanceObject> InstantiateToInstanceObject(
     CppGCManaged<NativeModule>::Ptr native_module =
         module_object->native_module();
     if (v8_flags.wasm_pgo_to_file && native_module->ShouldPgoDataBeWritten() &&
-        native_module->module()->num_declared_functions > 0) {
+        native_module->module()->num_defined_functions > 0) {
       WriteOutPGOTask::Schedule(std::move(native_module).as_shared_ptr());
     }
     if (builder.ExecuteStartFunction()) {
@@ -1332,7 +1353,7 @@ Maybe<bool> InstanceBuilder::Build_Phase1(
   // Allocate the array that will hold type feedback vectors.
   //--------------------------------------------------------------------------
   if (v8_flags.wasm_inlining) {
-    int num_functions = static_cast<int>(module_->num_declared_functions);
+    int num_functions = static_cast<int>(module_->num_defined_functions);
     // Zero-fill the array so we can do a quick Smi-check to test if a given
     // slot was initialized.
     DirectHandle<FixedArray> vectors =
@@ -1893,16 +1914,10 @@ bool InstanceBuilder::ProcessImportedFunction(int import_index,
     return true;
   }
 
-  int expected_arity = static_cast<int>(expected_sig->parameter_count());
-  if (IsJSFunctionKind(kind)) {
-    auto function = Cast<JSFunction>(callable);
-    Tagged<SharedFunctionInfo> shared = function->shared();
-    expected_arity = shared->internal_formal_parameter_count_without_receiver();
-  }
-
   WasmImportWrapperCache* cache = GetWasmImportWrapperCache();
   std::shared_ptr<wasm::WasmWrapperHandle> wrapper_handle = cache->Get(
-      isolate_, {kind, expected_sig, expected_arity, resolved.suspend()});
+      isolate_,
+      {kind, expected_sig, resolved.expected_arity(), resolved.suspend()});
 
   imported_entry.SetWasmToWrapper(isolate_, callable, std::move(wrapper_handle),
                                   resolved.suspend(), expected_sig);
@@ -2856,7 +2871,7 @@ void InstanceBuilder::LoadTableSegments() {
 void InstanceBuilder::InitializeTags() {
   DirectHandle<TrustedFixedArray> tags_table(trusted_data_->tags_table(),
                                              isolate_);
-  uint32_t tags_table_len = tags_table->length().value();
+  const uint32_t tags_table_len = tags_table->length().value();
   for (uint32_t index = 0; index < tags_table_len; ++index) {
     if (tags_table->get(index) != Smi::zero()) continue;
     DirectHandle<WasmExceptionTag> tag = WasmExceptionTag::New(isolate_, index);

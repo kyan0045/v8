@@ -38,6 +38,16 @@ void InterpreterFrameState::CopyFrom(const MaglevCompilationUnit& unit,
                                      bool preserve_known_node_aspects) {
   const MaglevCompilationInfo* info = unit.info();
   TRACE(TraceColor::kInfo << "Copying frame state from merge @" << &state);
+  // Eagerly clear dead registers and the accumulator before populating live
+  // values from the merge state. Skip dummy compilation units used by
+  // SubgraphBase, where labels only merge modified variables and dominating
+  // variables must remain intact in variable_frame_.
+  if (!unit.is_dummy()) {
+    for (int reg = 0; reg < unit.register_count(); ++reg) {
+      frame_[interpreter::Register(reg)] = nullptr;
+    }
+    frame_[interpreter::Register::virtual_accumulator()] = nullptr;
+  }
   state.frame_state().ForEachValue(
       unit, [&](ValueNode* value, interpreter::Register reg) {
         frame_[reg] = value;
@@ -385,8 +395,7 @@ void MergePointInterpreterFrameState::Merge(
 
 void LoopMergePointInterpreterFrameState::MergeLoop(
     Graph* graph, bool is_tracing, MaglevCompilationUnit& compilation_unit,
-    InterpreterFrameState& loop_end_state, BasicBlock* loop_end_block,
-    DeoptFrame* backedge_deopt_frame) {
+    InterpreterFrameState& loop_end_state, BasicBlock* loop_end_block) {
   // This should be the last predecessor we try to merge.
   DCHECK_EQ(predecessors_so_far_, predecessor_count_ - 1);
   DCHECK(is_unmerged_loop());
@@ -395,9 +404,9 @@ void LoopMergePointInterpreterFrameState::MergeLoop(
   if (!is_resumable_loop() &&
       (graph->compilation_info()->is_turbolev() ||
        graph->compilation_info()->flags().is_non_eager_inlining_enabled)) {
-    backedge_known_node_aspects_ = loop_end_state.known_node_aspects()->Clone();
+    backedge_known_node_aspects_ =
+        loop_end_state.known_node_aspects()->CloneForLoopBackedge();
   }
-  backedge_deopt_frame_ = backedge_deopt_frame;
 
   const MaglevCompilationInfo* info = compilation_unit.info();
   TRACE(TraceColor::kInfo << "Merging loop backedge...");
@@ -420,8 +429,7 @@ bool LoopMergePointInterpreterFrameState::TryMergeLoop(
     compiler::JSHeapBroker* broker, Graph* graph, bool is_tracing,
     MaglevCompilationUnit& compilation_unit,
     InterpreterFrameState& loop_end_state,
-    const std::function<BasicBlock*()>& FinishBlock,
-    DeoptFrame* backedge_deopt_frame) {
+    const std::function<BasicBlock*()>& FinishBlock) {
   // This should be the last predecessor we try to merge.
   DCHECK_EQ(predecessors_so_far_, predecessor_count_ - 1);
   DCHECK(is_unmerged_loop());
@@ -466,9 +474,9 @@ bool LoopMergePointInterpreterFrameState::TryMergeLoop(
   if (!is_resumable_loop() &&
       (graph->compilation_info()->is_turbolev() ||
        graph->compilation_info()->flags().is_non_eager_inlining_enabled)) {
-    backedge_known_node_aspects_ = loop_end_state.known_node_aspects()->Clone();
+    backedge_known_node_aspects_ =
+        loop_end_state.known_node_aspects()->CloneForLoopBackedge();
   }
-  backedge_deopt_frame_ = backedge_deopt_frame;
 
   BasicBlock* loop_end_block = FinishBlock();
   int input = predecessor_count_ - 1;

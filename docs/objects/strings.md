@@ -41,7 +41,7 @@ Bit:   6                      5             4                   3          2   1
 3. **Bit 4: Uncached External String (`kUncachedExternalStringMask = 1 << 4 = 0x10`)**:
    - `kUncachedExternalStringTag = 0x10`: Set on `ExternalString` instances whose C++ resource data pointer is not cached directly inside the V8 heap object (requiring a virtual call `resource()->data()`).
 4. **Bit 5: Shared String (`kSharedStringMask = 1 << 5 = 0x20`)**:
-   - `kSharedStringTag = 0x20`: Set when the string resides in the shared heap (`SharedSpace` or `ReadOnlySpace`) and can be accessed concurrently across multiple worker isolates (`JSAtomics` / shared structs). Only sequential and external strings can be shared (`SHARED_SEQ_*`, `SHARED_EXTERNAL_*`).
+   - `kSharedStringTag = 0x20`: Set when the string resides in the shared heap (`SharedSpace` or `ReadOnlySpace`) and can be accessed concurrently across multiple worker isolates (`JSAtomics` / shared structs). Only sequential strings can be shared (`SHARED_SEQ_*`).
 5. **Bit 6: Not Internalized (`kIsNotInternalizedMask = 1 << 6 = 0x40`)**:
    - `kInternalizedTag = 0x0`: The string is canonicalized in the `StringTable`. Only `SeqString` and `ExternalString` instances can be internalized.
    - `kNotInternalizedTag = 0x40`: Normal (non-internalized) string.
@@ -104,12 +104,13 @@ When an existing heap string (for example, a dynamically computed string stored 
 - Because other pointers on the heap still point to the original `String` address, V8 cannot simply free or move the original object outside a GC pause.
 - Instead, V8 overwrites the original `String`'s `Map` to `thin_one_byte_string_map` or `thin_two_byte_string_map` (`kThinStringTag`) and stores a pointer to the canonical `InternalizedString` in `ThinString::actual_`.
 - Just like flattened `ConsString`s, the GC updates pointers to `ThinString`s directly to `thin->actual()` during collection so the `ThinString` wrapper is reclaimed.
+- **Pointer identity is not stable across GC**: Because of this shortcutting, two string pointers that differ can become identical after a GC (never the other way around). A pointer comparison of strings computed before an operation that can trigger GC may therefore be stale, so string-equality fast paths that compare pointers first (e.g. compiled code before calling the `StringEqual` builtin) must not let the callee assume the strings are different objects; `StringBuiltinsAssembler::GenerateStringEqual` re-checks identity itself.
 
 ---
 
 ## 3. Name Hash Field and `StringForwardingTable` (`src/objects/name.h`)
 
-Every `Name` (`String` or `Symbol`) carries a 32-bit `raw_hash_field_` (`std::atomic<uint32_t>`). The lowest 2 bits (`Name::HashFieldTypeBits`) encode a 4-state tag (`Name::HashFieldType`) that serves three completely different roles depending on the string's content and concurrency state:
+Every `Name` (`String` or `Symbol`) carries a 32-bit `raw_hash_field_` (`std::atomic<uint32_t>`). The lowest 2 bits (`Name::Hash::HashFieldTypeBits`) encode a 4-state tag (`Name::HashFieldType`) that serves three completely different roles depending on the string's content and concurrency state:
 
 ```text
 31                                                           2  1  0

@@ -178,7 +178,7 @@ RUNTIME_FUNCTION(Runtime_CountUnoptimizedWasmToJSWrapper) {
     }
   }
   Tagged<ProtectedFixedArray> dispatch_tables = trusted_data->dispatch_tables();
-  uint32_t table_count = dispatch_tables->ulength().value();
+  const uint32_t table_count = dispatch_tables->length().value();
   for (uint32_t table_index = 0; table_index < table_count; ++table_index) {
     if (dispatch_tables->get(table_index) == Smi::zero()) continue;
     Tagged<WasmDispatchTable> table =
@@ -511,7 +511,7 @@ RUNTIME_FUNCTION(Runtime_GetWasmExceptionTagId) {
   CHECK(IsWasmExceptionTag(*tag));
   DirectHandle<TrustedFixedArray> tags_table(trusted_data->tags_table(),
                                              isolate);
-  uint32_t tags_table_len = tags_table->length().value();
+  const uint32_t tags_table_len = tags_table->length().value();
   for (uint32_t index = 0; index < tags_table_len; ++index) {
     if (tags_table->get(index) == *tag) return Smi::FromUInt(index);
   }
@@ -714,7 +714,6 @@ RUNTIME_FUNCTION(Runtime_WasmTraceMemory) {
 RUNTIME_FUNCTION(Runtime_WasmTierUpFunction) {
   SealHandleScope shs(isolate);
   DisallowGarbageCollection no_gc;
-  DCHECK(!v8_flags.wasm_jitless);
 
   if (V8_UNLIKELY(v8_flags.wasm_generate_compilation_hints ||
                   v8_flags.trace_wasm_generate_compilation_hints)) {
@@ -736,14 +735,17 @@ RUNTIME_FUNCTION(Runtime_WasmTierUpFunction) {
       static_cast<uint32_t>(func_index) >= module->functions.size()) {
     return CrashUnlessFuzzing(isolate);
   }
-  wasm::TierUpNowForTesting(isolate, trusted_data, func_index);
+
+  // Ignore tier-up requests when running in JITless mode.
+  if (!v8_flags.wasm_jitless) {
+    wasm::TierUpNowForTesting(isolate, trusted_data, func_index);
+  }
   return ReadOnlyRoots(isolate).undefined_value();
 }
 
 RUNTIME_FUNCTION(Runtime_WasmTriggerTierUpForTesting) {
   SealHandleScope shs(isolate);
   DisallowGarbageCollection no_gc;
-  DCHECK(!v8_flags.wasm_jitless);
 
   if (V8_UNLIKELY(v8_flags.wasm_generate_compilation_hints ||
                   v8_flags.trace_wasm_generate_compilation_hints)) {
@@ -765,7 +767,10 @@ RUNTIME_FUNCTION(Runtime_WasmTriggerTierUpForTesting) {
       static_cast<uint32_t>(func_index) >= module->functions.size()) {
     return CrashUnlessFuzzing(isolate);
   }
-  wasm::TriggerTierUp(isolate, trusted_data, func_index);
+  // Ignore tier-up requests when running in JITless mode.
+  if (!v8_flags.wasm_jitless) {
+    wasm::TriggerTierUp(isolate, trusted_data, func_index);
+  }
   return ReadOnlyRoots(isolate).undefined_value();
 }
 
@@ -807,12 +812,14 @@ static Tagged<Object> CreateWasmObject(Isolate* isolate,
       Cast<Map>(instance->trusted_data(isolate)->managed_object_maps()->get(
           type_index.index));
   if (is_struct) {
+    SBXCHECK(module->has_struct(type_index));
     const wasm::StructType* struct_type = module->struct_type(type_index);
     SBXCHECK_EQ(struct_type->field_count(), 1);
     SBXCHECK_EQ(struct_type->field(0), wasm::kWasmI64);
     return *isolate->factory()->NewWasmStruct(struct_type, &value,
                                               direct_handle(map, isolate));
   } else {
+    SBXCHECK(module->has_array(type_index));
     SBXCHECK_EQ(module->array_type(type_index)->element_type(), wasm::kWasmI64);
     return *isolate->factory()->NewWasmArray(
         wasm::kWasmI64, 1, value, direct_handle(map, isolate),

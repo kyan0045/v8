@@ -80,6 +80,7 @@ void LookupIterator::Next() {
   DCHECK_NE(JSPROXY, state_);
   DCHECK_NE(TRANSITION, state_);
   DCHECK_NE(NOT_FOUND, state_);
+  DCHECK_NE(STRING_LOOKUP_START_OBJECT, state_);
   DisallowGarbageCollection no_gc;
   has_property_ = false;
 
@@ -90,6 +91,8 @@ void LookupIterator::Next() {
     state_ = IsElement() ? LookupInSpecialHolder<true>(map, holder)
                          : LookupInSpecialHolder<false>(map, holder);
     if (IsFound()) return;
+  } else {
+    state_ = NOT_FOUND;
   }
 
   IsElement() ? NextInternal<true>(map, holder)
@@ -99,6 +102,7 @@ void LookupIterator::Next() {
 template <bool is_element>
 void LookupIterator::NextInternal(Tagged<Map> orig_map,
                                   Tagged<JSReceiver> holder) {
+  CHECK_EQ(NOT_FOUND, state_);
   Tagged<Map> map = orig_map;
   do {
     Tagged<JSReceiver> maybe_holder = NextHolder(map);
@@ -127,27 +131,32 @@ void LookupIterator::NextInternal(Tagged<Map> orig_map,
     holder = maybe_holder;
     map = holder->map();
     state_ = LookupInHolder<is_element>(map, holder);
-    if (interceptor_state_ == InterceptorState::kSkipNonMaskingOwnProperty &&
-        IsFound()) {
-      // In theory we also need to check JSPROXY but since the iterator doesn't
-      // know which question to ask, we assume the lookup succeeds.
-      switch (state_) {
-        // https://webidl.spec.whatwg.org/#dfn-named-property-visibility says a
-        // second named interceptor on the prototype chain is invisible. This
-        // only applies to named interceptors, not indexed ones.
-        case INTERCEPTOR:
-          if (!is_element) continue;
-          break;
-        case ACCESS_CHECK: {
+    if (interceptor_state_ == InterceptorState::kSkipNonMaskingOwnProperty) {
+      // We're only checking whether |holder| shadows the receiver's
+      // non-masking interceptor. Step past the special states that don't
+      // answer that question and keep looking in the same |holder|.
+      while (true) {
+        if (state_ == INTERCEPTOR) {
+          // https://webidl.spec.whatwg.org/#dfn-named-property-visibility says
+          // a second named interceptor on the prototype chain is invisible.
+          // This only applies to named interceptors, not indexed ones.
+          if (is_element) break;
+        } else if (state_ == ACCESS_CHECK) {
           // If an access check fails, we assume the lookup succeeds.
-          if (HasAccess()) {
-            continue;
+          if (!isolate_->MayAccess(
+                  isolate_->native_context(),
+                  direct_handle(Cast<JSObject>(holder), isolate_))) {
+            break;
           }
+        } else {
           break;
         }
-        default:
-          break;
+        state_ = LookupInSpecialHolder<is_element>(map, holder);
       }
+      // Nothing on |holder|, so move on to the next one.
+      if (!IsFound()) continue;
+      // In theory we also need to check JSPROXY but since the iterator doesn't
+      // know which question to ask, we assume the lookup succeeds.
       // We need fully reset state, since this is not a true hit.
       number_ = InternalIndex::NotFound();
       property_details_ = PropertyDetails::Empty();
@@ -400,19 +409,6 @@ void LookupIterator::InternalUpdateProtector(
         IsJSPromisePrototype(*receiver)) {
       Protectors::InvalidatePromiseThenLookupChain(isolate);
     }
-  } else if (*name == roots.match_all_symbol() ||
-             *name == roots.replace_symbol() || *name == roots.split_symbol()) {
-    if (!Protectors::IsNumberStringNotRegexpLikeIntact(isolate)) return;
-    // We need to protect the prototype chains of `Number.prototype` and
-    // `String.prototype`: that `Symbol.{matchAll|replace|split}` is not added
-    // as a property on any object on these prototype chains. We detect
-    // `Number.prototype` and `String.prototype` by checking for a prototype
-    // that is a JSPrimitiveWrapper. This is a safe approximation. Using
-    // JSPrimitiveWrapper as prototype should be sufficiently rare.
-    if (receiver->map()->is_prototype_map() &&
-        (IsJSPrimitiveWrapper(*receiver) || IsJSObjectPrototype(*receiver))) {
-      Protectors::InvalidateNumberStringNotRegexpLike(isolate);
-    }
   } else if (*name == roots.to_primitive_symbol()) {
     if (!Protectors::IsStringWrapperToPrimitiveIntact(isolate)) return;
     if (isolate->IsInCreationContext(*receiver,
@@ -500,9 +496,11 @@ void LookupIterator::PrepareForDataProperty(DirectHandle<Object> value) {
           dict->DetailsAtPut(dictionary_entry(), property_details_);
         }
 
-        Tagged<Map> old_map = holder->map();
-        if (old_map->is_prototype_map()) {
-          JSObject::InvalidatePrototypeChains(old_map);
+        if (V8_DICT_PROTOTYPES_BOOL) {
+          Tagged<Map> old_map = holder->map();
+          if (old_map->is_prototype_map()) {
+            JSObject::InvalidatePrototypeChains(old_map);
+          }
         }
       }
       return;
@@ -553,7 +551,7 @@ void LookupIterator::PrepareForDataProperty(DirectHandle<Object> value) {
       dict->DetailsAtPut(dictionary_entry(), property_details_);
     }
 
-    DCHECK_IMPLIES(new_map->is_prototype_map(),
+    DCHECK_IMPLIES(V8_DICT_PROTOTYPES_BOOL && new_map->is_prototype_map(),
                    !new_map->IsPrototypeValidityCellValid());
   }
 }
@@ -605,7 +603,7 @@ void LookupIterator::ReconfigureDataProperty(DirectHandle<Object> value,
           (attributes & READ_ONLY) != 0) ||
          (property_details_.attributes() & DONT_ENUM) !=
              (attributes & DONT_ENUM) ||
-         (V8_DICT_PROPERTY_CONST_TRACKING_BOOL &&
+         (V8_DICT_PROTOTYPES_BOOL &&
           property_details_.constness() == PropertyConstness::kConst))) {
       // Invalidate prototype validity cell when a property is reconfigured
       // from writable to read-only as this may invalidate transitioning store
@@ -945,7 +943,7 @@ Maybe<bool> LookupIterator::TransitionToAccessorPair(
     if (receiver->HasSlowArgumentsElements()) {
       Tagged<SloppyArgumentsElements> parameter_map =
           Cast<SloppyArgumentsElements>(receiver->elements());
-      const uint32_t length = parameter_map->ulength().value();
+      const uint32_t length = parameter_map->length().value();
       if (number_.is_found() && number_.as_uint32() < length) {
         parameter_map->set_mapped_entries(
             number_.as_int(), ReadOnlyRoots(isolate_).the_hole_value());
@@ -1094,7 +1092,7 @@ bool LookupIterator::DictCanStayConst(Tagged<Object> value) const {
     current_value = dict->ValueAt(dictionary_entry());
   }
 
-  return IsUninitializedHole(current_value);
+  return IsUninitializedHole(current_value) || current_value == value;
 }
 
 InternalIndex LookupIterator::GetFieldDescriptorIndex() const {
@@ -1177,7 +1175,7 @@ void LookupIterator::WriteDataValue(DirectHandle<Object> value,
       // Check that in case of PropertyConstness::kConst field the existing
       // value is equal to |value| or uninitialized.
       DCHECK_IMPLIES(!initializing_store && property_details_.constness() ==
-                                                 PropertyConstness::kConst,
+                                                PropertyConstness::kConst,
                      CanStayConst(*value));
       Cast<JSObject>(*holder)->WriteToField(descriptor_number(),
                                             property_details_, *value);
@@ -1404,7 +1402,7 @@ LookupIterator::State LookupIterator::LookupInRegularHolder(
 // property.
 // static
 bool LookupIterator::HasInternalMarkerProperty(
-    Isolate* isolate, Tagged<JSReceiver> const holder,
+    Isolate* isolate, Tagged<JSObject> const holder,
     DirectHandle<Symbol> const marker) {
   DisallowGarbageCollection no_gc;
   Tagged<Map> map = holder->map();
@@ -1539,7 +1537,7 @@ std::optional<Tagged<Object>> ConcurrentLookupIterator::TryGetOwnCowElement(
   // The former is the source of truth, but due to concurrent reads it may not
   // match the given `array_elements`.
   if (index >= static_cast<size_t>(array_length)) return {};
-  if (index >= static_cast<size_t>(array_elements->ulength().value())) {
+  if (index >= static_cast<size_t>(array_elements->length().value())) {
     return {};
   }
 
@@ -1571,6 +1569,13 @@ ConcurrentLookupIterator::TryGetOwnConstantElement(
 
   DCHECK_LE(index, JSObject::kMaxElementIndex);
 
+  Tagged<Map> holder_map = holder->map(kAcquireLoad);
+  if (holder_map->is_access_check_needed() ||
+      holder_map->has_indexed_interceptor() ||
+      IsJSModuleNamespaceMap(holder_map)) {
+    return kGaveUp;
+  }
+
   // Own 'constant' elements (PropertyAttributes READ_ONLY|DONT_DELETE) occur in
   // three main cases:
   //
@@ -1589,7 +1594,7 @@ ConcurrentLookupIterator::TryGetOwnConstantElement(
   if (IsFrozenElementsKind(elements_kind)) {
     if (!IsFixedArray(elements)) return kGaveUp;
     Tagged<FixedArray> elements_fixed_array = Cast<FixedArray>(elements);
-    if (index >= elements_fixed_array->ulength().value()) {
+    if (index >= elements_fixed_array->length().value()) {
       return kGaveUp;
     }
     Tagged<Object> result =

@@ -41,7 +41,7 @@ constexpr int64_t kMaxExactlyRepresentableValue =
 constexpr int64_t kMaxSaturatedValue = kMaxExactlyRepresentableValue + 1;
 
 inline Range RefinedInputRange(ValueNode* node) {
-  node = node->UnwrapIdentities();
+  node = node->UnwrapAliases();
   Range refined = Range::All();
   switch (node->opcode()) {
     case Opcode::kInt32BitwiseAnd:
@@ -58,10 +58,18 @@ inline Range RefinedInputRange(ValueNode* node) {
         refined = Range(int64_t{INT32_MIN} >> s, int64_t{INT32_MAX} >> s);
       }
       break;
-    case Opcode::kInt32ShiftRightLogical:
-      if (auto shift = node->TryGetInt32ConstantInput(1)) {
-        int32_t s = *shift & 0x1f;
-        refined = Range(0, int64_t{UINT32_MAX} >> s);
+    case Opcode::kInt32Min:
+      for (int i = 0; i < 2; ++i) {
+        if (auto bound = node->TryGetInt32ConstantInput(i)) {
+          refined = Range::Intersect(refined, Range(INT32_MIN, *bound));
+        }
+      }
+      break;
+    case Opcode::kInt32Max:
+      for (int i = 0; i < 2; ++i) {
+        if (auto bound = node->TryGetInt32ConstantInput(i)) {
+          refined = Range::Intersect(refined, Range(*bound, INT32_MAX));
+        }
       }
       break;
     default:
@@ -71,7 +79,6 @@ inline Range RefinedInputRange(ValueNode* node) {
 }
 
 inline int64_t GetMaxExactValueOfRange(Range range) {
-  if (range.is_empty()) return kMaxSaturatedValue;
   std::optional<int64_t> min = range.min();
   std::optional<int64_t> max = range.max();
   if (!min.has_value() || !max.has_value()) {
@@ -224,6 +231,20 @@ class PropagateTruncationProcessor {
     return ProcessResult::kContinue;
   }
 
+  ProcessResult Process(StoreIntTypedArrayElement* node) {
+    return ProcessIntStore(node,
+                           node->elements_kind() == UINT8_CLAMPED_ELEMENTS);
+  }
+  ProcessResult Process(StoreIntConstantTypedArrayElement* node) {
+    return ProcessIntStore(node,
+                           node->elements_kind() == UINT8_CLAMPED_ELEMENTS);
+  }
+  ProcessResult Process(StoreInt32DataViewElement* node) {
+    return ProcessIntStore(node,
+                           node->external_array_type() ==
+                               ExternalArrayType::kExternalUint8ClampedArray);
+  }
+
   void PostProcessGraph(Graph* graph) {}
 
  private:
@@ -231,9 +252,9 @@ class PropagateTruncationProcessor {
   ZoneAbslFlatHashMap<ValueNode*, int64_t> max_exact_value_;
 
   static ValueNode* UnwrapForTruncation(ValueNode* node) {
-    node = node->UnwrapIdentities();
+    node = node->UnwrapAliases();
     if (node->Is<ChangeInt32ToFloat64>()) {
-      return node->input_node(0)->UnwrapIdentities();
+      return node->input_node(0)->UnwrapAliases();
     }
     return node;
   }
@@ -363,6 +384,23 @@ class PropagateTruncationProcessor {
       DCHECK(!input.node()->can_truncate_to_int32());
     }
 #endif  // DEBUG
+  }
+
+  // An integer store keeps only the low bits of its value, which commutes with
+  // truncation. A clamped store saturates instead.
+  template <typename NodeT>
+  ProcessResult ProcessIntStore(NodeT* node, bool is_clamped) {
+    // Index is the only truncatable input besides Value.
+    static_assert(std::is_same_v<NodeT, StoreIntTypedArrayElement> ||
+                  std::is_same_v<NodeT, StoreIntConstantTypedArrayElement> ||
+                  std::is_same_v<NodeT, StoreInt32DataViewElement>);
+    static_assert(!NodeT::kProperties.has_eager_deopt_info());
+    static_assert(!NodeT::kProperties.can_lazy_deopt());
+    node->IndexInput().node()->set_can_truncate_to_int32(false);
+    if (is_clamped) {
+      node->ValueInput().node()->set_can_truncate_to_int32(false);
+    }
+    return ProcessResult::kContinue;
   }
 
   ProcessResult ProcessSingleInputSpecialNode(ValueNode* node) {

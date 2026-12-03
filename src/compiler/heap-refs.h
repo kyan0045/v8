@@ -662,7 +662,7 @@ class JSObjectRef : public JSReceiverRef {
   //
   // This is *not* allowed to be a double representation field. Those should use
   // GetOwnFastDoubleProperty, to avoid unnecessary HeapNumber allocation.
-  OptionalObjectRef GetOwnFastConstantDataProperty(
+  V8_EXPORT_PRIVATE OptionalObjectRef GetOwnFastConstantDataProperty(
       JSHeapBroker* broker, Representation field_representation,
       FieldIndex index, CompilationDependencies* dependencies) const;
 
@@ -839,6 +839,7 @@ class V8_EXPORT_PRIVATE ContextRef : public HeapObjectRef {
   V(JSFunction, promise_then)                    \
   V(JSFunction, regexp_exec_function)            \
   V(JSFunction, regexp_function)                 \
+  V(JSFunction, regexp_match_function)           \
   V(JSFunction, string_function)                 \
   V(JSFunction, symbol_function)                 \
   V(JSGlobalObject, global_object)               \
@@ -867,6 +868,7 @@ class V8_EXPORT_PRIVATE ContextRef : public HeapObjectRef {
   V(Map, map_key_value_iterator_map)             \
   V(Map, map_value_iterator_map)                 \
   V(Map, meta_map)                               \
+  V(Map, regexp_prototype_map)                   \
   V(Map, set_key_value_iterator_map)             \
   V(Map, set_value_iterator_map)                 \
   V(Map, sloppy_arguments_map)                   \
@@ -1377,6 +1379,10 @@ class V8_EXPORT_PRIVATE ModuleRef : public HeapObjectRef {
   IndirectHandle<Module> object() const;
 
   Module::Status status() const;
+
+  // See Module::IsSCCEvaluatedSuccessfully. Once this returns true it holds
+  // forever, so optimized code relying on it needs no compilation dependency.
+  bool IsSCCEvaluatedSuccessfully() const;
 
   // Returns the cell for the export [name], or nullopt if there is no such
   // export, it is not resolved to a cell, or the module's exports are not

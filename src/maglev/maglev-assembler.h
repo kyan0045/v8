@@ -5,6 +5,8 @@
 #ifndef V8_MAGLEV_MAGLEV_ASSEMBLER_H_
 #define V8_MAGLEV_MAGLEV_ASSEMBLER_H_
 
+#include <optional>
+
 #include "src/base/logging.h"
 #include "src/base/strong-alias.h"
 #include "src/codegen/atomic-memory-order.h"
@@ -103,19 +105,6 @@ class V8_EXPORT_PRIVATE MaglevAssembler : public MacroAssembler {
       : MacroAssembler(isolate, zone, CodeObjectRequired{false}),
         code_gen_state_(code_gen_state) {}
 
-  static constexpr RegList GetAllocatableRegisters() {
-#if defined(V8_TARGET_ARCH_ARM)
-    return kAllocatableGeneralRegisters - kMaglevExtraScratchRegister;
-#elif defined(V8_TARGET_ARCH_RISCV64)
-    return kAllocatableGeneralRegisters - kMaglevExtraScratchRegister -
-           kMaglevFlagsRegister;
-#elif defined(V8_TARGET_ARCH_LOONG64)
-    return kAllocatableGeneralRegisters - kMaglevFlagsRegister;
-#else
-    return kAllocatableGeneralRegisters;
-#endif
-  }
-
 #if defined(V8_TARGET_ARCH_RISCV64) || defined(V8_TARGET_ARCH_LOONG64)
   static constexpr Register GetFlagsRegister() { return kMaglevFlagsRegister; }
 #endif  // V8_TARGET_ARCH_RISCV64 || V8_TARGET_ARCH_LOONG64
@@ -139,10 +128,6 @@ class V8_EXPORT_PRIVATE MaglevAssembler : public MacroAssembler {
 #else
     UNREACHABLE();
 #endif
-  }
-
-  static constexpr DoubleRegList GetAllocatableDoubleRegisters() {
-    return kAllocatableDoubleRegisters;
   }
 
   inline MemOperand GetStackSlot(const compiler::AllocatedOperand& operand);
@@ -208,7 +193,11 @@ class V8_EXPORT_PRIVATE MaglevAssembler : public MacroAssembler {
     set_reachable(false);
   }
 
+  // IsRootConstant does not support ConstantOperand inputs; callers with
+  // UseAny inputs must fold constants via TryEvaluateIsRootConstant first.
   inline Condition IsRootConstant(Input input, RootIndex root_index);
+  inline std::optional<bool> TryEvaluateIsRootConstant(Input input,
+                                                       RootIndex root_index);
 
   inline void Branch(Condition condition, BasicBlock* if_true,
                      BasicBlock* if_false, BasicBlock* next_block);
@@ -363,6 +352,14 @@ class V8_EXPORT_PRIVATE MaglevAssembler : public MacroAssembler {
   inline void LoadUnsignedDataViewElement(Register result,
                                           Register data_pointer, Register index,
                                           int element_size);
+  inline void LoadFloatDataViewElement(DoubleRegister result,
+                                       Register data_pointer, Register index,
+                                       ExternalArrayType type,
+                                       bool reverse_byte_order);
+  inline void StoreFloatDataViewElement(DoubleRegister value,
+                                        Register data_pointer, Register index,
+                                        ExternalArrayType type,
+                                        bool reverse_byte_order);
 
   enum class CharCodeMaskMode { kValueIsInRange, kMustApplyMask };
 
@@ -370,6 +367,8 @@ class V8_EXPORT_PRIVATE MaglevAssembler : public MacroAssembler {
   // {result} is allowed to alias with either {string} or {index}, but not with
   // the scratch registers.
   // {result} is an int32.
+  // TODO(jgruber): External strings call the runtime. Read their characters
+  // with a C call instead, as CSA and Turboshaft do.
   void StringCharCodeOrCodePointAt(
       BuiltinStringPrototypeCharCodeOrCodePointAt::Mode mode,
       RegisterSnapshot& register_snapshot, Register result, Register string,
@@ -572,11 +571,25 @@ class V8_EXPORT_PRIVATE MaglevAssembler : public MacroAssembler {
   inline void LoadInt32(Register dst, MemOperand src);
   inline void StoreInt32(MemOperand dst, Register src);
 
+  inline void LoadFloat16(DoubleRegister dst, MemOperand src);
+  static inline uint8_t StoreFloat16GeneralTemporaryCount();
+  static inline uint8_t StoreFloat16DoubleTemporaryCount();
+  inline void StoreFloat16(MemOperand dst, DoubleRegister src);
   inline void LoadFloat32(DoubleRegister dst, MemOperand src);
   inline void StoreFloat32(MemOperand dst, DoubleRegister src);
   inline void LoadFloat64(DoubleRegister dst, MemOperand src);
   inline void StoreFloat64(MemOperand dst, DoubleRegister src);
 
+  inline void LoadUnalignedFloat16(DoubleRegister dst, Register base,
+                                   Register index);
+  inline void LoadUnalignedFloat16AndReverseByteOrder(DoubleRegister dst,
+                                                      Register base,
+                                                      Register index);
+  inline void StoreUnalignedFloat16(Register base, Register index,
+                                    DoubleRegister src);
+  inline void ReverseByteOrderAndStoreUnalignedFloat16(Register base,
+                                                       Register index,
+                                                       DoubleRegister src);
   inline void LoadUnalignedFloat32(DoubleRegister dst, Register base,
                                    Register index);
   inline void LoadUnalignedFloat32AndReverseByteOrder(DoubleRegister dst,
@@ -854,6 +867,18 @@ class V8_EXPORT_PRIVATE MaglevAssembler : public MacroAssembler {
                                     bool fallthrough_when_true, Label* if_false,
                                     Label::Distance false_distance,
                                     bool fallthrough_when_false);
+  // The int32 compares above on the inputs of a node. An Int32Constant or
+  // Uint32Constant input is read as an immediate, with the operands swapped
+  // and the condition commuted when it is the left one; any other input is
+  // read from its register. TryGetInt32Immediate is that constant's value,
+  // for the node's location constraints, which need not give it a register.
+  inline void CompareInt32AndJumpIf(Input left, Input right, Condition cond,
+                                    Label* target,
+                                    Label::Distance distance = Label::kFar);
+  inline void CompareInt32AndBranch(Input left, Input right, Condition cond,
+                                    BasicBlock* if_true, BasicBlock* if_false,
+                                    BasicBlock* next_block);
+  static inline std::optional<int32_t> TryGetInt32Immediate(Input input);
   inline void CompareIntPtrAndBranch(Register r1, int32_t value, Condition cond,
                                      BasicBlock* if_true, BasicBlock* if_false,
                                      BasicBlock* next_block);
@@ -1029,6 +1054,17 @@ class V8_EXPORT_PRIVATE MaglevAssembler : public MacroAssembler {
   // Returns the condition code satisfied if tagging is successful. Only use
   // this when SmiValuesAre31Bits(); otherwise use SmiTag(dst, src).
   inline Condition TrySmiTagInt32(Register dst, Register src);
+
+  // The register, immediate and condition of a compare of {left} with
+  // {right} under {cond} once its constant input is read as an immediate, or
+  // nullopt when neither input is one.
+  struct ImmediateCompare {
+    Register reg;
+    int32_t value;
+    Condition cond;
+  };
+  static inline std::optional<ImmediateCompare> TryGetImmediateCompare(
+      Input left, Input right, Condition cond);
 
   MaglevCodeGenState* const code_gen_state_;
   TemporaryRegisterScope* scratch_register_scope_ = nullptr;
@@ -1333,6 +1369,40 @@ constexpr Condition UnsignedConditionFor(Operation operation) {
       return kUnsignedGreaterThan;
     case Operation::kGreaterThanOrEqual:
       return kUnsignedGreaterThanEqual;
+    default:
+      UNREACHABLE();
+  }
+}
+
+// Whether {cond} orders its operands as signed integers. kEqual and kNotEqual
+// hold for either signedness.
+constexpr bool IsSignedCondition(Condition cond) {
+  return cond == kLessThan || cond == kLessThanEqual || cond == kGreaterThan ||
+         cond == kGreaterThanEqual;
+}
+
+// The condition under which the operands of {cond}, swapped, compare the same.
+constexpr Condition CommuteCondition(Condition cond) {
+  switch (cond) {
+    case kEqual:
+    case kNotEqual:
+      return cond;
+    case kLessThan:
+      return kGreaterThan;
+    case kLessThanEqual:
+      return kGreaterThanEqual;
+    case kGreaterThan:
+      return kLessThan;
+    case kGreaterThanEqual:
+      return kLessThanEqual;
+    case kUnsignedLessThan:
+      return kUnsignedGreaterThan;
+    case kUnsignedLessThanEqual:
+      return kUnsignedGreaterThanEqual;
+    case kUnsignedGreaterThan:
+      return kUnsignedLessThan;
+    case kUnsignedGreaterThanEqual:
+      return kUnsignedLessThanEqual;
     default:
       UNREACHABLE();
   }

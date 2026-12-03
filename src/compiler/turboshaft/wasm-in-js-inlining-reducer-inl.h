@@ -24,6 +24,7 @@
 #include "src/wasm/wasm-module.h"
 #include "src/wasm/wasm-objects-inl.h"
 #include "src/wasm/wasm-opcodes-inl.h"
+#include "src/wasm/wasm-subtyping.h"
 
 namespace v8::internal::compiler::turboshaft {
 
@@ -484,7 +485,7 @@ class WasmInJsInliningInterface {
           return __ Word32RotateLeft(lhs, __ Word32BitwiseAnd(rhs, 0x1f));
         } else {
           return __ Word32RotateRight(
-              lhs, __ Word32Sub(32, __ Word32BitwiseAnd(rhs, 0x1f)));
+              lhs, __ Word32BitwiseAnd(__ Word32Sub(0, rhs), 0x1f));
         }
       case wasm::kExprI32Eq:
         return __ Word32Equal(lhs, rhs);
@@ -539,7 +540,7 @@ class WasmInJsInliningInterface {
         } else {
           return __ Word64RotateRight(
               lhs, __ Word32BitwiseAnd(
-                       __ Word32Sub(64, __ TruncateWord64ToWord32(rhs)), 0x3f));
+                       __ Word32Sub(0, __ TruncateWord64ToWord32(rhs)), 0x3f));
         }
       case wasm::kExprI64Eq:
         return __ Word64Equal(lhs, rhs);
@@ -688,24 +689,21 @@ class WasmInJsInliningInterface {
 
   void GlobalGet(FullDecoder* decoder, Value* result,
                  const wasm::GlobalIndexImmediate& imm) {
-    SharedFlag shared = decoder->module_->globals[imm.index].shared;
-    if (shared) {
-      return Bailout(decoder);
-    }
     result->op = __ GlobalGet(trusted_instance_data_, imm.global);
   }
 
   void GlobalSet(FullDecoder* decoder, const Value& value,
                  const wasm::GlobalIndexImmediate& imm) {
-    SharedFlag shared = decoder->module_->globals[imm.index].shared;
-    if (shared) {
-      return Bailout(decoder);
-    }
     __ GlobalSet(trusted_instance_data_, value.op, imm.global);
   }
 
   void Forward(FullDecoder* decoder, const Value& from, Value* to) {
-    to->op = from.op;
+    if (to->type.is_ref() &&
+        !wasm::IsSubtypeOf(from.type, to->type, decoder->module_)) {
+      to->op = __ AnnotateWasmType(from.get<Object>(), to->type);
+    } else {
+      to->op = from.op;
+    }
   }
 
   void DoReturn(FullDecoder* decoder, uint32_t drop_values) {
@@ -743,7 +741,8 @@ class WasmInJsInliningInterface {
                            Value* result) {
     __ TrapIfNot(__ IsNull(obj.get<Object>(), obj.type), frame_state_,
                  TrapId::kTrapIllegalCast);
-    Forward(decoder, obj, result);
+    result->op = __ AnnotateWasmType(
+        obj.get<Object>(), wasm::ToNullSentinel({obj.type, decoder->module_}));
   }
   void AssertNotNullTypecheck(FullDecoder* decoder, const Value& obj,
                               Value* result) {
@@ -821,16 +820,45 @@ class WasmInJsInliningInterface {
   // `turboshaft-graph-interface.cc`. Think of a way to DRY, e.g., by moving
   // functionality into Turboshaft `Assembler::Wasm*()` methods or introducing a
   // new, common reducer.
+  void RefI31(FullDecoder* decoder, const Value& input, Value* result) {
+    result->op = __ WasmRefI31(input.get<Word32>(), result->type.is_shared());
+  }
+
+  void I31GetS(FullDecoder* decoder, const Value& input, Value* result) {
+    result->op = __ WasmI31Get(NullCheck<Smi>(input), /*is_signed=*/true);
+  }
+
+  void I31GetU(FullDecoder* decoder, const Value& input, Value* result) {
+    result->op = __ WasmI31Get(NullCheck<Smi>(input), /*is_signed=*/false);
+  }
+
+  void RefTest(FullDecoder* decoder, wasm::HeapType target, const Value& object,
+               Value* result, bool null_succeeds) {
+    V<Map> rtt = RttCanon(target.ref_index());
+    compiler::WasmTypeCheckConfig config{
+        object.type,
+        ValueType::RefMaybeNull(
+            target, null_succeeds ? wasm::kNullable : wasm::kNonNullable),
+        compiler::GetExactness(decoder->module_, target)};
+    result->op = __ WasmTypeCheck(object.get<Object>(), rtt, config);
+  }
+
+  void RefTestAbstract(FullDecoder* decoder, const Value& object,
+                       wasm::HeapType type, Value* result, bool null_succeeds) {
+    compiler::WasmTypeCheckConfig config{
+        object.type,
+        ValueType::RefMaybeNull(
+            type, null_succeeds ? wasm::kNullable : wasm::kNonNullable)};
+    result->op = __ WasmTypeCheck(object.get<Object>(),
+                                  OptionalV<Map>::Nullopt(), config);
+  }
+
   void RefCast(FullDecoder* decoder, const Value& object, Value* result) {
-    ValueType target = result->type;
-    if (target.is_shared()) {
-      return Bailout(decoder);
-    }
     if (v8_flags.wasm_assume_ref_cast_succeeds) {
-      // TODO(14108): Implement type guards.
       Forward(decoder, object, result);
       return;
     }
+    ValueType target = result->type;
     V<Map> rtt = RttCanon(target.ref_index());
     compiler::WasmTypeCheckConfig config{
         object.type, target,
@@ -842,7 +870,6 @@ class WasmInJsInliningInterface {
   void RefCastAbstract(FullDecoder* decoder, const Value& object,
                        wasm::HeapType type, Value* result, bool null_succeeds) {
     if (v8_flags.wasm_assume_ref_cast_succeeds) {
-      // TODO(14108): Implement type guards.
       Forward(decoder, object, result);
       return;
     }
@@ -962,12 +989,7 @@ class WasmInJsInliningInterface {
   BAILOUT_WASM_OP(ArrayNewSegment)
   BAILOUT_WASM_OP(ArrayInitSegment)
 
-  BAILOUT_WASM_OP(RefI31)
-  BAILOUT_WASM_OP(I31GetS)
-  BAILOUT_WASM_OP(I31GetU)
   BAILOUT_WASM_OP(RefGetDesc)
-  BAILOUT_WASM_OP(RefTest)
-  BAILOUT_WASM_OP(RefTestAbstract)
 
   BAILOUT_WASM_OP(RefCastDescEq)
 
@@ -1027,6 +1049,17 @@ class WasmInJsInliningInterface {
   BAILOUT_WASM_OP(WideOp4)
 
  private:
+  template <typename T = Object>
+  V<T> NullCheck(const Value& value,
+                 TrapId trap_id = TrapId::kTrapNullDereference) {
+    V<T> not_null_value = value.get<T>();
+    if (value.type.is_nullable()) {
+      not_null_value =
+          __ AssertNotNull(not_null_value, frame_state_, value.type, trap_id);
+    }
+    return not_null_value;
+  }
+
   void set_current_wasm_source_position(FullDecoder* decoder) {
     __ set_current_wasm_source_position(
         SourcePosition(decoder->position(), inlining_id_));
@@ -1082,7 +1115,12 @@ WasmBodyInliningResult WasmInJSInliningReducer<Next>::TryInlineWasmBody(
     return WasmBodyInliningResult::Failed();
   }
   DCHECK_LT(func_idx - module->num_imported_functions,
-            module->num_declared_functions);
+            module->num_defined_functions);
+
+  if (native_module->compilation_state()->detected_features().has_shared()) {
+    TRACE("- not inlining: module uses experimental 'shared' feature");
+    return WasmBodyInliningResult::Failed();
+  }
 
   const bool has_current_catch_block = __ current_catch_block();
   if (lazy_deopt_on_throw) {
@@ -1108,6 +1146,12 @@ WasmBodyInliningResult WasmInJSInliningReducer<Next>::TryInlineWasmBody(
       (native_module->HasDebugInfo() &&
        native_module->GetDebugInfo()->HasBreakpoint(func_idx))) {
     TRACE("- not inlining: wasm function has breakpoints");
+    return WasmBodyInliningResult::Failed();
+  }
+
+  if (__ data()->info()->HasReachedMaxInliningId()) {
+    TRACE("- not inlining: maximum inlining id has been reached");
+    __ data()->info()->set_could_not_inline_all_candidates();
     return WasmBodyInliningResult::Failed();
   }
 
@@ -1154,12 +1198,13 @@ WasmBodyInliningResult WasmInJSInliningReducer<Next>::TryInlineWasmBody(
       __ Bind(inlinee_body_and_rest);
       return WasmBodyInliningResult::Failed();
     }
+    DCHECK(!detected.has_shared());
     DCHECK(can_inline_decoder.interface().result().success);
   }
 
   // The inlining succeeded, register the inlined Wasm function in the
   // compilation info.
-  int inlining_id = __ data() -> info()->AddInlinedFunction(
+  int inlining_id = __ data()->info()->AddInlinedFunction(
       inlined_data.shared_fct_info, Handle<BytecodeArray>(),
       inlined_data.call_pos);
 
@@ -1172,7 +1217,7 @@ WasmBodyInliningResult WasmInJSInliningReducer<Next>::TryInlineWasmBody(
   emitting_decoder.Decode();
   DCHECK(emitting_decoder.ok());
   DCHECK(emitting_decoder.interface().result().success);
-  __ data() -> set_wasm_in_js_inlined_any_body();
+  __ data()->set_wasm_in_js_inlined_any_body();
   TRACE("- inlining Wasm function");
   return emitting_decoder.interface().result();
 }
@@ -1196,7 +1241,7 @@ WasmInJSInliningReducer<Next>::CreateWasmInlinedIntoJSFrameState(
   constexpr int kLocalCount = 0;
   const FrameStateType frame_type = FrameStateType::kWasmInlinedIntoJS;
   IndirectHandle<BytecodeArray> bytecode_array_handle = {};
-  Zone* zone = __ data() -> compilation_zone();
+  Zone* zone = __ data()->compilation_zone();
 
   const FrameStateFunctionInfo* frame_state_function_info =
       zone->template New<compiler::FrameStateFunctionInfo>(
@@ -1235,7 +1280,7 @@ WasmInJSInliningReducer<Next>::CreateJSWasmCallBuiltinContinuationFrameState(
   const FrameStateType frame_type =
       FrameStateType::kJSToWasmBuiltinContinuation;
   Handle<SharedFunctionInfo> shared = Handle<SharedFunctionInfo>();
-  Zone* zone = __ data() -> compilation_zone();
+  Zone* zone = __ data()->compilation_zone();
 
   const FrameStateFunctionInfo* frame_state_function_info =
       zone->template New<compiler::JSToWasmFrameStateFunctionInfo>(

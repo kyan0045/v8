@@ -463,9 +463,7 @@ TEST_F(UnifiedHeapWithCustomSpaceSnapshotTest, ConsistentIdAfterCompaction) {
   EXPECT_EQ(original_pointer, gced->object.Get());
 
   // Manually run a GC with compaction. The GCed object should move.
-  CppHeap::From(isolate()->heap()->cpp_heap())
-      ->compactor()
-      .EnableForNextGCForTesting();
+  isolate()->heap()->cpp_heap()->compactor().EnableForNextGCForTesting();
   i::InvokeMajorGC(isolate(), i::GCFlag::kReduceMemoryFootprint);
   EXPECT_NE(original_pointer, gced->object.Get());
 
@@ -624,6 +622,76 @@ TEST_F(UnifiedHeapSnapshotTest, EphemeronContainerNotReachableFromStack) {
     EXPECT_TRUE(std::string_view(backing_to_value->name())
                     .ends_with(expected_name.str()));
   }
+}
+
+namespace {
+
+class EphemeronMixin : public cppgc::GarbageCollectedMixin {
+ public:
+  void Trace(cppgc::Visitor* v) const override {}
+};
+
+class OtherEphemeronMixin : public cppgc::GarbageCollectedMixin {
+ public:
+  void Trace(cppgc::Visitor* v) const override {}
+
+ protected:
+  uint64_t padding_ = 0;
+};
+
+class GCedWithEphemeronMixin
+    : public cppgc::GarbageCollected<GCedWithEphemeronMixin>,
+      public OtherEphemeronMixin,
+      public EphemeronMixin {
+ public:
+  void Trace(cppgc::Visitor* v) const override {
+    OtherEphemeronMixin::Trace(v);
+    EphemeronMixin::Trace(v);
+  }
+};
+
+class EphemeronHolderWithMixins
+    : public cppgc::GarbageCollected<EphemeronHolderWithMixins> {
+ public:
+  EphemeronHolderWithMixins(EphemeronMixin* key, EphemeronMixin* value)
+      : ephemeron_pair_(key, value) {}
+  void Trace(cppgc::Visitor* visitor) const { visitor->Trace(ephemeron_pair_); }
+
+ private:
+  cppgc::EphemeronPair<EphemeronMixin, EphemeronMixin> ephemeron_pair_;
+};
+
+}  // namespace
+
+TEST_F(UnifiedHeapSnapshotTest, EphemeronPairWithMixins) {
+  cppgc::Persistent<GCedWithEphemeronMixin> key =
+      cppgc::MakeGarbageCollected<GCedWithEphemeronMixin>(allocation_handle());
+  cppgc::Persistent<GCedWithEphemeronMixin> value =
+      cppgc::MakeGarbageCollected<GCedWithEphemeronMixin>(allocation_handle());
+  cppgc::Persistent<EphemeronHolderWithMixins> holder =
+      cppgc::MakeGarbageCollected<EphemeronHolderWithMixins>(
+          allocation_handle(), key.Get(), value.Get());
+  ASSERT_NE(static_cast<void*>(key.Get()),
+            static_cast<void*>(static_cast<EphemeronMixin*>(key.Get())));
+  ASSERT_NE(static_cast<void*>(value.Get()),
+            static_cast<void*>(static_cast<EphemeronMixin*>(value.Get())));
+
+  const v8::HeapSnapshot* snapshot =
+      TakeHeapSnapshot(cppgc::EmbedderStackState::kNoHeapPointers);
+  ASSERT_TRUE(IsValidSnapshot(snapshot));
+
+  HeapSnapshot* heap_snapshot =
+      reinterpret_cast<HeapSnapshot*>(const_cast<v8::HeapSnapshot*>(snapshot));
+  const HeapEntry* holder_entry =
+      GetEntryFor(isolate(), heap_snapshot, holder.Get());
+  const HeapEntry* key_entry = GetEntryFor(isolate(), heap_snapshot, key.Get());
+  const HeapEntry* value_entry =
+      GetEntryFor(isolate(), heap_snapshot, value.Get());
+  ASSERT_NE(nullptr, holder_entry);
+  ASSERT_NE(nullptr, key_entry);
+  ASSERT_NE(nullptr, value_entry);
+  EXPECT_NE(nullptr, FindFirstEdgeTo(*key_entry, *value_entry));
+  EXPECT_NE(nullptr, FindFirstEdgeTo(*holder_entry, *value_entry));
 }
 
 TEST_F(UnifiedHeapSnapshotTest, RetainedByCppStackRootTracedReference) {
@@ -1141,7 +1209,7 @@ TEST_F(UnifiedHeapSnapshotTest, WrappedContext) {
       *snapshot,
       {kExpectedGCRootsName, kExpectedCppRootsName,
        wrapped->GetHumanReadableName(), "system / NativeContext",
-       "system / EmbedderDataArray", wrapped->GetHumanReadableName()},
+       wrapped->GetHumanReadableName()},
       true));
 
   wrapped->set_detachedness(v8::EmbedderGraph::Node::Detachedness::kDetached);
@@ -1152,7 +1220,7 @@ TEST_F(UnifiedHeapSnapshotTest, WrappedContext) {
       *snapshot,
       {kExpectedGCRootsName, kExpectedCppRootsName,
        wrapped->GetHumanReadableName(), "system / NativeContext",
-       "system / EmbedderDataArray", wrapped->GetHumanReadableName()},
+       wrapped->GetHumanReadableName()},
       true));
   ForEachEntryWithName(
       snapshot, wrapped->GetHumanReadableName(), [](const HeapEntry& entry) {
@@ -1447,6 +1515,64 @@ TEST_F(UnifiedHeapSnapshotTest, WeakMember) {
   ASSERT_NE(nullptr, edge);
   EXPECT_EQ(HeapGraphEdge::kWeak, edge->type());
   EXPECT_EQ(target_entry, edge->to());
+}
+
+namespace {
+
+class InConstructionNameProvider final
+    : public cppgc::GarbageCollected<InConstructionNameProvider>,
+      public cppgc::NameProvider {
+ public:
+  static constexpr const char kExpectedName[] = "InConstructionNameProvider";
+
+  template <typename Callback>
+  explicit InConstructionNameProvider(Callback callback) {
+    callback(this);
+    constructed_ = true;
+  }
+
+  void Trace(cppgc::Visitor*) const {}
+  const char* GetHumanReadableName() const final {
+    EXPECT_TRUE(constructed_);
+    return kExpectedName;
+  }
+
+ private:
+  bool constructed_ = false;
+};
+
+}  // namespace
+
+TEST_F(UnifiedHeapSnapshotTest, InConstructionNameProviderOnStack) {
+  static constexpr const char kExpectedInConstructionName[] =
+      "InConstructionObject";
+  auto* volatile object =
+      cppgc::MakeGarbageCollected<InConstructionNameProvider>(
+          allocation_handle(), [this](InConstructionNameProvider* self) {
+            cppgc::Persistent<InConstructionNameProvider> persistent(self);
+            const v8::HeapSnapshot* snapshot = TakeHeapSnapshot(
+                cppgc::EmbedderStackState::kMayContainHeapPointers);
+            EXPECT_TRUE(IsValidSnapshot(snapshot));
+            // While `self` is still in construction, `GetName()` must not call
+            // `GetHumanReadableName()` and instead reports the placeholder
+            // in-construction name (since `TakeHeapSnapshot` uses class names
+            // for unnamed objects). Verify this for both conservative stack
+            // roots and persistent roots.
+            EXPECT_TRUE(ContainsRetainingPath(
+                *snapshot, {kExpectedGCRootsName, kExpectedCppStackRootsName,
+                            kExpectedInConstructionName}));
+            EXPECT_TRUE(ContainsRetainingPath(
+                *snapshot, {kExpectedGCRootsName, kExpectedCppRootsName,
+                            kExpectedInConstructionName}));
+          });
+  const v8::HeapSnapshot* snapshot_after =
+      TakeHeapSnapshot(cppgc::EmbedderStackState::kMayContainHeapPointers);
+  EXPECT_TRUE(IsValidSnapshot(snapshot_after));
+  EXPECT_TRUE(ContainsRetainingPath(
+      *snapshot_after, {kExpectedGCRootsName, kExpectedCppStackRootsName,
+                        InConstructionNameProvider::kExpectedName}));
+  EXPECT_STREQ(object->GetHumanReadableName(),
+               InConstructionNameProvider::kExpectedName);
 }
 
 }  // namespace internal

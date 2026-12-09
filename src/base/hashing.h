@@ -11,12 +11,15 @@
 #include <cstddef>
 #include <cstring>
 #include <functional>
+#include <iterator>
+#include <memory>
 #include <span>
 #include <type_traits>
 #include <utility>
 
 #include "src/base/base-export.h"
 #include "src/base/bits.h"
+#include "src/base/logging.h"
 #include "src/base/macros.h"
 #include "third_party/rapidhash-v8/rapidhash.h"
 #include "third_party/rapidhash-v8/secret.h"
@@ -107,6 +110,30 @@ V8_INLINE size_t hash_combine(size_t seed, size_t hash) {
 constexpr int kCollidingHash = 1234;
 #endif  // V8_HASHES_COLLIDE
 
+namespace detail {
+
+// Inline-linkage copy of RAPIDHASH_DEFAULT_SECRET so header templates can pass
+// it to rapidhash() without ODR-using a static constexpr array.
+static_assert(std::size(RAPIDHASH_DEFAULT_SECRET) == 3);
+inline constexpr uint64_t kRapidhashDefaultSecret[3] = {
+    RAPIDHASH_DEFAULT_SECRET[0],
+    RAPIDHASH_DEFAULT_SECRET[1],
+    RAPIDHASH_DEFAULT_SECRET[2],
+};
+
+// Only contiguous non-volatile integral types with unique object
+// representations qualify for bulk byte hashing: pointers, structs, and enums
+// may have custom hash_value/base::hash (or operator==), and floats normalize
+// -0.0 to +0.0.
+template <typename It>
+concept BulkHashableIterator =
+    std::contiguous_iterator<It> &&
+    !std::is_volatile_v<std::remove_reference_t<std::iter_reference_t<It>>> &&
+    std::is_integral_v<std::iter_value_t<It>> &&
+    std::has_unique_object_representations_v<std::iter_value_t<It>>;
+
+}  // namespace detail
+
 // base::Hasher makes it easier to combine multiple fields into one hash and
 // avoids the ambiguity of the different {hash_combine} methods.
 class Hasher {
@@ -130,13 +157,27 @@ class Hasher {
   }
 
   // Hash a range of values and combine the hashes into this hasher's hash.
+  // Contiguous ranges of non-volatile integral types with unique object
+  // representations are bulk-hashed in host-endian byte order via rapidhash;
+  // therefore, the result is not guaranteed to match calling Add() per element,
+  // splitting AddRange(), using a non-contiguous container, or hashing the
+  // same values with a different element width or endianness.
   template <typename Iterator>
   Hasher& AddRange(Iterator first, Iterator last) {
-    // TODO(clemensb): If the iterator returns an integral or POD value smaller
-    // than size_t we can combine multiple elements together to get better
-    // hashing performance.
-    for (; first != last; ++first) Add(*first);
-    return *this;
+    if constexpr (detail::BulkHashableIterator<Iterator>) {
+      using ValueType = std::iter_value_t<Iterator>;
+      if (first == last) return *this;
+      DCHECK_GT(last - first, 0);
+      const size_t byte_len =
+          static_cast<size_t>(last - first) * sizeof(ValueType);
+      hash_ = static_cast<size_t>(
+          rapidhash(reinterpret_cast<const uint8_t*>(std::to_address(first)),
+                    byte_len, hash_, detail::kRapidhashDefaultSecret));
+      return *this;
+    } else {
+      for (; first != last; ++first) Add(*first);
+      return *this;
+    }
   }
 
   // Hash a collection of values and combine the hashes into this hasher's hash.
